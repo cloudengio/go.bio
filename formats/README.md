@@ -4,5 +4,7 @@
 import cloudeng.io/bio/formats
 ```
 
+Package formats and its sub packages provide support for working with
+various bioinformatics file formats.
 
 
