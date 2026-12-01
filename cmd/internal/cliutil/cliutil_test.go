@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"cloudeng.io/algo/container/stream"
 	"cloudeng.io/bio/cmd/internal/cliutil"
@@ -269,6 +270,58 @@ func TestWithIO(t *testing.T) {
 	}
 }
 
+func TestWithIOGzipIntegrityErrors(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out")
+	if err := os.WriteFile(out, []byte("existing-output"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	valid := gzipData(t, strings.Repeat("ACGT\n", 100))
+	if len(valid) < 20 {
+		t.Fatalf("unexpectedly short gzip fixture: %d bytes", len(valid))
+	}
+
+	// Truncated gzip body: keep header + first few compressed bytes, drop rest.
+	truncBody := valid[:16]
+	// Truncated gzip trailer: drop the final 4 bytes of the 8-byte trailer.
+	truncTrailer := valid[:len(valid)-4]
+	// Bad CRC32 checksum: flip a bit in the 4-byte CRC32 at len-8..len-5.
+	badChecksum := append([]byte(nil), valid...)
+	badChecksum[len(badChecksum)-6] ^= 0xff
+
+	copyFn := func(r io.Reader, w io.Writer) error {
+		_, err := io.Copy(w, r)
+		return err
+	}
+
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		wantErr error
+	}{
+		{"truncated body", truncBody, io.ErrUnexpectedEOF},
+		{"truncated trailer", truncTrailer, io.ErrUnexpectedEOF},
+		{"bad checksum", badChecksum, gzip.ErrChecksum},
+	} {
+		inPath := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".gz")
+		if err := os.WriteFile(inPath, tc.payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := cliutil.WithIO(nil, nil, []string{inPath}, out, copyFn)
+		if !errors.Is(err, tc.wantErr) {
+			t.Errorf("%s: got err %v, want %v", tc.name, err, tc.wantErr)
+		}
+		got, readErr := os.ReadFile(out)
+		if readErr != nil || string(got) != "existing-output" {
+			t.Errorf("%s: existing output was modified: %q (%v)", tc.name, got, readErr)
+		}
+		if tmps := listTemps(t, dir); len(tmps) != 0 {
+			t.Errorf("%s: temporary files left behind: %v", tc.name, tmps)
+		}
+	}
+}
+
 type num struct{ v int64 }
 
 func scanner(n int64, failAt int64) *stream.Scanner[num] {
@@ -349,5 +402,72 @@ func TestOutputFormat(t *testing.T) {
 	var out bytes.Buffer
 	if err := cliutil.WriteJSON(&out, map[string]int{"a": 1}); err != nil || out.String() != "{\n  \"a\": 1\n}\n" {
 		t.Errorf("WriteJSON: %q, %v", out.String(), err)
+	}
+}
+
+func closeWithTimeout(t *testing.T, closeFn func() error) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		done <- closeFn()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("closeFn: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("closeFn hung")
+	}
+}
+
+func TestOpenInputPipeStalledStdin(t *testing.T) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	})
+
+	baseGoroutines := runtime.NumGoroutine()
+
+	gw := gzip.NewWriter(pw)
+	if _, err := io.WriteString(gw, "hello\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	r, closeFn, err := cliutil.OpenInput(pr, "")
+	if err != nil {
+		t.Fatalf("OpenInput: %v", err)
+	}
+	buf := make([]byte, 6)
+	if _, err := io.ReadFull(r, buf); err != nil || string(buf) != "hello\n" {
+		t.Fatalf("ReadFull: %q, %v", buf, err)
+	}
+
+	// Early cleanup while pw remains open (stalled producer) must finish promptly.
+	closeWithTimeout(t, closeFn)
+
+	// Caller-owned stdin must remain open after closeFn returns.
+	if _, err := pw.Write([]byte{'X'}); err != nil {
+		t.Fatalf("write sentinel to pipe: %v", err)
+	}
+	var one [1]byte
+	if _, err := pr.Read(one[:]); err != nil || one[0] != 'X' {
+		t.Fatalf("caller-owned stdin unreadable: %q, %v", one[0], err)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for runtime.NumGoroutine() > baseGoroutines && time.Now().Before(deadline) {
+		runtime.Gosched()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > baseGoroutines {
+		t.Fatalf("goroutine leak: got %d, baseline %d", got, baseGoroutines)
 	}
 }
