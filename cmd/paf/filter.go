@@ -12,6 +12,7 @@ import (
 	"io"
 
 	"cloudeng.io/algo/container/stream"
+	"cloudeng.io/bio/cmd/internal/cliutil"
 	"cloudeng.io/bio/formats/paf"
 	"cloudeng.io/cmdutil/boolexpr"
 )
@@ -49,7 +50,7 @@ func (c *filterCommand) run(ctx context.Context, values any, args []string) erro
 		pafOpts = append(pafOpts, paf.WithSkipTags(true))
 	}
 
-	return withIO(c.in, c.out, args, fv.Output, func(in io.Reader, out io.Writer) error {
+	return cliutil.WithIO(c.in, c.out, args, fv.Output, func(in io.Reader, out io.Writer) error {
 		sc := paf.NewScanner(in, pafOpts...)
 		defer func() { _ = sc.Close() }()
 		matched, err := writeFiltered(ctx, sc, out, expr, fv.Count)

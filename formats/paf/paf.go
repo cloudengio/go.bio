@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+
+	"cloudeng.io/bio/formats/internal/textstream"
 )
 
 // Sentinel errors returned (wrapped) by the PAF parsers. Use errors.Is to
@@ -157,23 +159,13 @@ func (t T) AppendText(b []byte) ([]byte, error) {
 
 // ParseLine parses a single PAF line (with or without a trailing \n or \r\n).
 func ParseLine(line []byte) (T, error) {
-	line = trimLineEnding(line)
+	line = textstream.TrimLineEnding(line)
 	return parseLine(line, nil, false)
 }
 
 // Parse parses a single PAF line string (with or without a trailing \n or \r\n).
 func Parse(line string) (T, error) {
 	return ParseLine([]byte(line))
-}
-
-func trimLineEnding(line []byte) []byte {
-	if len(line) > 0 && line[len(line)-1] == '\n' {
-		line = line[:len(line)-1]
-	}
-	if len(line) > 0 && line[len(line)-1] == '\r' {
-		line = line[:len(line)-1]
-	}
-	return line
 }
 
 func nextField(b []byte) (field, rest []byte, hasMore bool) {
@@ -198,7 +190,7 @@ func parseNonNegInt64(b []byte) (int64, error) {
 	return n, nil
 }
 
-func nextNameField(b []byte, label string, in *interner) (string, []byte, error) {
+func nextNameField(b []byte, label string, in *textstream.Interner) (string, []byte, error) {
 	f, rest, more := nextField(b)
 	if !more {
 		return "", nil, ErrTooFewFields
@@ -206,7 +198,7 @@ func nextNameField(b []byte, label string, in *interner) (string, []byte, error)
 	if len(f) == 0 {
 		return "", nil, fmt.Errorf("%w: %s", ErrEmptyField, label)
 	}
-	return in.get(f), rest, nil
+	return in.Get(f), rest, nil
 }
 
 func nextStrandField(b []byte) (byte, []byte, error) {
@@ -220,7 +212,7 @@ func nextStrandField(b []byte) (byte, []byte, error) {
 	return f[0], rest, nil
 }
 
-func parseLine(line []byte, in *interner, skipTags bool) (T, error) {
+func parseLine(line []byte, in *textstream.Interner, skipTags bool) (T, error) {
 	var rec T
 	var err error
 	rest := line
@@ -298,7 +290,7 @@ func nextIntField(b []byte) (int64, []byte, error) {
 
 // parseTags parses the optional tags. Empty fields, such as those produced
 // by a trailing tab, are ignored.
-func parseTags(rest []byte, in *interner) ([]Tag, error) {
+func parseTags(rest []byte, in *textstream.Interner) ([]Tag, error) {
 	n := bytes.Count(rest, []byte{'\t'}) + 1
 	var tags []Tag
 	for {
@@ -327,7 +319,7 @@ func isAlnum(c byte) bool { return isAlpha(c) || (c >= '0' && c <= '9') }
 // parseTag parses a TAG:TYPE:VALUE field. The key must match
 // [A-Za-z][A-Za-z0-9] and an 'A' value must be a single character; other
 // values are validated lazily by the Tag accessors.
-func parseTag(f []byte, in *interner) (Tag, error) {
+func parseTag(f []byte, in *textstream.Interner) (Tag, error) {
 	if len(f) < 5 || f[2] != ':' || f[4] != ':' || !isAlpha(f[0]) || !isAlnum(f[1]) {
 		return Tag{}, fmt.Errorf("%w: %q", ErrInvalidTag, f)
 	}
@@ -341,7 +333,7 @@ func parseTag(f []byte, in *interner) (Tag, error) {
 		return Tag{}, fmt.Errorf("%w: %q", ErrInvalidTagType, f[3])
 	}
 	return Tag{
-		Key:   in.get(f[:2]),
+		Key:   in.Get(f[:2]),
 		Type:  f[3],
 		Value: string(f[5:]),
 	}, nil

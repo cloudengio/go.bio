@@ -1,10 +1,9 @@
-module cloudeng.io/bio/cmd
+module cloudeng.io/bio
 
 go 1.27.4
 
 require (
 	cloudeng.io/algo v0.0.0-20261128182720-0bd27e24c402
-	cloudeng.io/bio/formats v0.0.0-00010101000000-000000000000
 	cloudeng.io/cmdutil v0.0.0-20261128182720-0bd27e24c402
 )
 
@@ -19,7 +18,3 @@ require (
 	golang.org/x/sys v0.50.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
-
-// TODO: replace with a pseudo-version of cloudeng.io/bio/formats once
-// formats/paf has been merged to main.
-replace cloudeng.io/bio/formats => ../formats

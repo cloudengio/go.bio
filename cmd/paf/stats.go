@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 
+	"cloudeng.io/bio/cmd/internal/cliutil"
 	"cloudeng.io/bio/formats/paf"
 	"cloudeng.io/cmdutil/flags"
 	"cloudeng.io/cmdutil/subcmd"
@@ -73,7 +74,7 @@ func (c *statsCommand) run(ctx context.Context, values any, args []string) error
 	if sf.Expr != "" {
 		opts = append(opts, paf.WithFilterExpr(sf.Expr))
 	}
-	return withIO(c.in, c.out, args, sf.Output, func(in io.Reader, out io.Writer) error {
+	return cliutil.WithIO(c.in, c.out, args, sf.Output, func(in io.Reader, out io.Writer) error {
 		s, err := paf.ComputeStats(ctx, in, opts...)
 		if err != nil {
 			return err
