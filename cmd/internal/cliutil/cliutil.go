@@ -117,7 +117,8 @@ func CheckDistinct(inPath, outPath string) error {
 }
 
 // OpenInput opens path (or defaultIn when path == "") and transparently wraps
-// gzip-compressed streams detected via magic bytes.
+// gzip-compressed streams detected via magic bytes using [stream.NewReader]
+// to overlap I/O, gzip decompression, and downstream parsing.
 func OpenInput(defaultIn io.Reader, path string) (io.Reader, func() error, error) {
 	r := defaultIn
 	closeFn := func() error { return nil }
@@ -132,12 +133,17 @@ func OpenInput(defaultIn io.Reader, path string) (io.Reader, func() error, error
 	if magic, err := br.Peek(2); err != nil || magic[0] != 0x1f || magic[1] != 0x8b {
 		return br, closeFn, nil
 	}
-	gz, err := gzip.NewReader(br)
+	src := stream.NewReader(br)
+	gz, err := gzip.NewReader(src)
 	if err != nil {
+		_ = src.Close()
 		_ = closeFn()
 		return nil, nil, fmt.Errorf("%s: %w", displayName(path), err)
 	}
-	return gz, func() error { return errors.Join(gz.Close(), closeFn()) }, nil
+	rd := stream.NewReader(gz)
+	return rd, func() error {
+		return errors.Join(rd.Close(), gz.Close(), src.Close(), closeFn())
+	}, nil
 }
 
 func displayName(path string) string {
