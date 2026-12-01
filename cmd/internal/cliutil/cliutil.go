@@ -117,27 +117,67 @@ func CheckDistinct(inPath, outPath string) error {
 }
 
 // OpenInput opens path (or defaultIn when path == "") and transparently wraps
-// gzip-compressed streams detected via magic bytes.
+// gzip-compressed streams detected via magic bytes. For owned regular files it
+// uses [stream.NewReader] to overlap I/O, gzip decompression, and downstream
+// parsing; caller-owned inputs (defaultIn) and non-regular files are not
+// prefetched because a stalled producer cannot safely be interrupted on early
+// close.
 func OpenInput(defaultIn io.Reader, path string) (io.Reader, func() error, error) {
-	r := defaultIn
-	closeFn := func() error { return nil }
-	if path != "" {
-		f, err := os.Open(path) // #nosec G304 -- CLI input file path
-		if err != nil {
-			return nil, nil, err
-		}
-		r, closeFn = f, f.Close
+	if path == "" {
+		return openInputStream(defaultIn, path, nil, false)
+	}
+	f, err := os.Open(path) // #nosec G304 -- CLI input file path
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return openInputStream(f, path, f.Close, info.Mode().IsRegular())
+}
+
+func openInputStream(r io.Reader, path string, ownedClose func() error, prefetch bool) (io.Reader, func() error, error) {
+	closeFn := ownedClose
+	if closeFn == nil {
+		closeFn = func() error { return nil }
 	}
 	br := bufio.NewReader(r)
 	if magic, err := br.Peek(2); err != nil || magic[0] != 0x1f || magic[1] != 0x8b {
 		return br, closeFn, nil
 	}
-	gz, err := gzip.NewReader(br)
+	if !prefetch || ownedClose == nil {
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			_ = closeFn()
+			return nil, nil, fmt.Errorf("%s: %w", displayName(path), err)
+		}
+		return gz, func() error { return errors.Join(gz.Close(), closeFn()) }, nil
+	}
+	src := stream.NewReader(br)
+	gz, err := gzip.NewReader(src)
 	if err != nil {
-		_ = closeFn()
+		// Unblock any stalled read on the owned source before waiting for src's
+		// prefetch worker to exit.
+		_ = ownedClose()
+		_ = src.Close()
 		return nil, nil, fmt.Errorf("%s: %w", displayName(path), err)
 	}
-	return gz, func() error { return errors.Join(gz.Close(), closeFn()) }, nil
+	rd := stream.NewReader(gz)
+	return rd, func() error {
+		// Close the owned source first so blocked reads inside src/rd unblock
+		// before waiting for the prefetch workers. Close rd before src so src
+		// is never closed concurrently with rd's worker reading from gz -> src.
+		closeErr := ownedClose()
+		rdErr := rd.Close()
+		gzErr := gz.Close()
+		if errors.Is(gzErr, fs.ErrClosed) {
+			gzErr = nil
+		}
+		srcErr := src.Close()
+		return errors.Join(closeErr, rdErr, gzErr, srcErr)
+	}, nil
 }
 
 func displayName(path string) string {

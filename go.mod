@@ -3,7 +3,7 @@ module cloudeng.io/bio
 go 1.27.4
 
 require (
-	cloudeng.io/algo v0.0.0-20261128182720-0bd27e24c402
+	cloudeng.io/algo v0.0.0-20261201054710-4d274bbfc8fb
 	cloudeng.io/cmdutil v0.0.0-20261128182720-0bd27e24c402
 )
 
