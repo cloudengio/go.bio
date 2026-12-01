@@ -16,13 +16,16 @@ import (
 
 type alphabetFlag fasta.Alphabet
 
-func (alphabetFlag) EnumValues() map[string]alphabetFlag {
-	return map[string]alphabetFlag{
-		"any":     alphabetFlag(fasta.AlphabetAny),
-		"dna":     alphabetFlag(fasta.AlphabetDNA),
-		"rna":     alphabetFlag(fasta.AlphabetRNA),
-		"protein": alphabetFlag(fasta.AlphabetProtein),
+var alphabetValues = func() map[string]alphabetFlag {
+	m := map[string]alphabetFlag{}
+	for _, a := range fasta.Alphabets() {
+		m[a.String()] = alphabetFlag(a)
 	}
+	return m
+}()
+
+func (alphabetFlag) EnumValues() map[string]alphabetFlag {
+	return alphabetValues
 }
 
 type filterFlags struct {

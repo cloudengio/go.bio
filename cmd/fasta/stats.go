@@ -16,7 +16,7 @@ import (
 
 type statsFlags struct {
 	Expr     string                           `subcmd:"expr,,optional boolean filter expression applied before computing statistics"`
-	Alphabet flags.Enum[alphabetFlag]         `subcmd:"alphabet,any,'sequence alphabet validation: any, dna, rna, or protein'"`
+	Alphabet flags.Enum[alphabetFlag]         `subcmd:"alphabet,any,'sequence alphabet validation: any, dna, rna, or protein; lowercase (soft-masked) bases are always accepted and are reported as soft_masked, so there is no --uppercase option'"`
 	Format   flags.Enum[cliutil.OutputFormat] `subcmd:"format,text,output format: text or json"`
 	Output   string                           `subcmd:"output,,output file path (defaults to stdout)"`
 }
@@ -29,7 +29,7 @@ type statsCommand struct {
 type statsJSON struct {
 	fasta.Stats
 	MeanLength   float64 `json:"mean_length"`
-	MedianLength int64   `json:"median_length"`
+	MedianLength float64 `json:"median_length"`
 	N50          int64   `json:"n50"`
 	L50          int64   `json:"l50"`
 	N90          int64   `json:"n90"`

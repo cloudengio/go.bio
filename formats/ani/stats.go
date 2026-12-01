@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"cloudeng.io/algo/container/stream"
+	"cloudeng.io/bio/formats/internal/streamutil"
 	"cloudeng.io/cmdutil/boolexpr"
 )
 
@@ -139,96 +140,53 @@ func (s *Stats) String() string {
 	return sb.String()
 }
 
-type statsOptions struct {
-	hasFilter  bool
-	filter     boolexpr.T
-	filterExpr string
-	hasExprStr bool
-	aniOpts    []Option
-}
-
 // StatsOption configures [ComputeStats] and [ScanStats].
-type StatsOption func(*statsOptions)
+type StatsOption func(*streamutil.StatsOptions[Option])
 
 // WithFilter applies expr to each record before including it in the statistics.
 // An empty expression (expr.IsEmpty()) is treated as no filter.
 func WithFilter(expr boolexpr.T) StatsOption {
-	return func(o *statsOptions) {
-		o.hasFilter = !expr.IsEmpty()
-		o.filter = expr
-		o.hasExprStr = false
-	}
+	return func(o *streamutil.StatsOptions[Option]) { o.SetFilter(expr) }
 }
 
 // WithFilterExpr parses expr using [ParseFilter] and applies it to each record
 // before including it in the statistics. An empty or whitespace-only string is
 // treated as no filter.
 func WithFilterExpr(expr string) StatsOption {
-	return func(o *statsOptions) {
-		o.hasExprStr = true
-		o.filterExpr = expr
-	}
+	return func(o *streamutil.StatsOptions[Option]) { o.SetFilterExpr(expr) }
 }
 
 // WithANIOptions passes additional [Option] values to [NewScanner] when
 // invoked by [ComputeStats].
 func WithANIOptions(opts ...Option) StatsOption {
-	return func(o *statsOptions) {
-		o.aniOpts = append(o.aniOpts, opts...)
-	}
-}
-
-func resolveStatsOptions(opts []StatsOption) (statsOptions, error) {
-	var o statsOptions
-	for _, fn := range opts {
-		fn(&o)
-	}
-	if o.hasExprStr {
-		expr, err := ParseFilter(o.filterExpr)
-		if err != nil {
-			return statsOptions{}, err
-		}
-		o.filter = expr
-		o.hasFilter = !expr.IsEmpty()
-	}
-	return o, nil
+	return func(o *streamutil.StatsOptions[Option]) { o.AddFormatOptions(opts...) }
 }
 
 // ComputeStats streams ANI records from r and computes dataset statistics,
 // optionally filtering records before aggregation.
 func ComputeStats(ctx context.Context, r io.Reader, opts ...StatsOption) (Stats, error) {
-	o, err := resolveStatsOptions(opts)
+	o, err := streamutil.ResolveStatsOptions(opts, ParseFilter)
 	if err != nil {
 		return Stats{}, err
 	}
-	sc := NewScanner(r, o.aniOpts...)
+	sc := NewScanner(r, o.FormatOpts...)
 	defer func() { _ = sc.Close() }()
-	return scanStats(ctx, sc, o)
+	return scanStats(ctx, sc, o.Filter())
 }
 
 // ScanStats consumes records from sc and computes dataset statistics,
 // optionally filtering records before aggregation.
 func ScanStats(ctx context.Context, sc *stream.Scanner[T], opts ...StatsOption) (Stats, error) {
-	o, err := resolveStatsOptions(opts)
+	o, err := streamutil.ResolveStatsOptions(opts, ParseFilter)
 	if err != nil {
 		return Stats{}, err
 	}
-	return scanStats(ctx, sc, o)
+	return scanStats(ctx, sc, o.Filter())
 }
 
-func scanStats(ctx context.Context, sc *stream.Scanner[T], o statsOptions) (Stats, error) {
+func scanStats(ctx context.Context, sc *stream.Scanner[T], expr boolexpr.T) (Stats, error) {
 	var s Stats
-	var rec T
-	for sc.Scan(ctx) {
-		rec = sc.Data()
-		if o.hasFilter && !o.filter.Eval(&rec) {
-			s.FilteredOut++
-			continue
-		}
-		s.Add(rec)
-	}
-	if err := sc.Err(); err != nil {
-		return s, err
-	}
-	return s, nil
+	filteredOut, err := streamutil.ScanFiltered(ctx, sc, expr, s.Add)
+	s.FilteredOut = filteredOut
+	return s, err
 }

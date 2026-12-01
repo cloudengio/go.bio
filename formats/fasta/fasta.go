@@ -6,8 +6,10 @@ package fasta
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -23,6 +25,11 @@ var (
 	ErrUnexpectedSequence = errors.New("sequence data before header")
 	// ErrInvalidSymbol indicates a sequence byte disallowed by the configured Alphabet.
 	ErrInvalidSymbol = errors.New("invalid sequence symbol")
+	// ErrMultipleRecords indicates more than one record in the input to
+	// ParseRecord.
+	ErrMultipleRecords = errors.New("multiple records")
+	// ErrUnknownAlphabet indicates an unrecognised alphabet name.
+	ErrUnknownAlphabet = errors.New("unknown alphabet")
 )
 
 // Alphabet selects sequence character validation performed while parsing.
@@ -39,6 +46,41 @@ const (
 	AlphabetProtein
 )
 
+var alphabetNames = [...]string{
+	AlphabetAny:     "any",
+	AlphabetDNA:     "dna",
+	AlphabetRNA:     "rna",
+	AlphabetProtein: "protein",
+}
+
+// Alphabets returns all supported alphabets in a fixed order.
+func Alphabets() []Alphabet {
+	return []Alphabet{AlphabetAny, AlphabetDNA, AlphabetRNA, AlphabetProtein}
+}
+
+// String returns the alphabet's name as accepted by ParseAlphabet.
+func (a Alphabet) String() string {
+	if int(a) < len(alphabetNames) {
+		return alphabetNames[a]
+	}
+	return fmt.Sprintf("Alphabet(%d)", a)
+}
+
+// ParseAlphabet parses an alphabet name ("any", "dna", "rna" or "protein",
+// case-insensitive). The empty string is treated as AlphabetAny.
+func ParseAlphabet(s string) (Alphabet, error) {
+	name := strings.ToLower(strings.TrimSpace(s))
+	if name == "" {
+		return AlphabetAny, nil
+	}
+	for _, a := range Alphabets() {
+		if a.String() == name {
+			return a, nil
+		}
+	}
+	return 0, fmt.Errorf("%w: %q", ErrUnknownAlphabet, s)
+}
+
 var (
 	dnaTable     [256]bool
 	rnaTable     [256]bool
@@ -49,6 +91,7 @@ func init() {
 	initTable(&dnaTable, "ACGTNRYSWKMBDHV-.")
 	initTable(&rnaTable, "ACGUNRYSWKMBDHV-.")
 	initTable(&proteinTable, "ACDEFGHIKLMNPQRSTVWYBZXUO*-.")
+	initBaseClasses()
 }
 
 func initTable(tbl *[256]bool, chars string) {
@@ -100,76 +143,113 @@ type Counts struct {
 	Lower int64 `json:"lower"`
 }
 
-// BaseCounts counts nucleotide, ambiguous, gap, and lowercase (soft-masked)
-// bases in t.Seq.
-func (t T) BaseCounts() Counts {
-	var c Counts
-	for _, b := range t.Seq {
-		if b >= 'a' && b <= 'z' {
-			c.Lower++
-			b -= 'a' - 'A'
-		}
-		switch b {
-		case 'A':
-			c.A++
-		case 'C':
-			c.C++
-		case 'G':
-			c.G++
-		case 'T', 'U':
-			c.T++
-		case 'N':
-			c.N++
-		case '-', '.':
-			c.Gap++
-		default:
-			c.Other++
-		}
-	}
-	return c
+// Add adds the counts in o to c.
+func (c *Counts) Add(o Counts) {
+	c.A += o.A
+	c.C += o.C
+	c.G += o.G
+	c.T += o.T
+	c.N += o.N
+	c.Gap += o.Gap
+	c.Other += o.Other
+	c.Lower += o.Lower
 }
 
-// GCContent returns the fraction of non-gap bases that are G or C, in [0, 1].
-// Returns 0 if there are no non-gap bases.
-func (t T) GCContent() float64 {
-	c := t.BaseCounts()
-	nonGap := int64(len(t.Seq)) - c.Gap
-	if nonGap <= 0 {
+// GCContent returns the fraction of unambiguous nucleotides (A, C, G and
+// T/U) that are G or C, in [0, 1], or 0 if there are none. N, other IUPAC
+// ambiguity codes and gaps are excluded, as is conventional (e.g. seqkit,
+// QUAST), so that N-rich assemblies are not reported as GC-poor.
+func (c Counts) GCContent() float64 {
+	acgt := c.A + c.C + c.G + c.T
+	if acgt <= 0 {
 		return 0
 	}
-	return float64(c.G+c.C) / float64(nonGap)
+	return float64(c.G+c.C) / float64(acgt)
 }
 
-// NCount returns the count of ambiguous 'N'/'n' bases in t.Seq.
-func (t T) NCount() int64 {
-	var n int64
-	for _, b := range t.Seq {
-		if b == 'N' || b == 'n' {
-			n++
-		}
-	}
-	return n
+// NonGap returns the number of symbols that are not gaps.
+func (c Counts) NonGap() int64 {
+	return c.A + c.C + c.G + c.T + c.N + c.Other
 }
 
-// NFraction returns the fraction of non-gap bases that are 'N'/'n', in [0, 1].
-func (t T) NFraction() float64 {
-	c := t.BaseCounts()
-	nonGap := int64(len(t.Seq)) - c.Gap
+// NFraction returns the fraction of non-gap symbols that are N, in [0, 1],
+// or 0 if there are none.
+func (c Counts) NFraction() float64 {
+	nonGap := c.NonGap()
 	if nonGap <= 0 {
 		return 0
 	}
 	return float64(c.N) / float64(nonGap)
 }
 
+const (
+	classA = iota
+	classC
+	classG
+	classT
+	classN
+	classGap
+	classOther
+	numClasses
+	classLower = 0x80
+)
+
+var baseClass [256]uint8
+
+func initBaseClasses() {
+	for i := range baseClass {
+		baseClass[i] = classOther
+	}
+	for b, cl := range map[byte]uint8{
+		'A': classA, 'C': classC, 'G': classG, 'T': classT, 'U': classT, 'N': classN,
+	} {
+		baseClass[b] = cl
+	}
+	for b := byte('a'); b <= 'z'; b++ {
+		baseClass[b] = baseClass[b-'a'+'A'] | classLower
+	}
+	baseClass['-'] = classGap
+	baseClass['.'] = classGap
+}
+
+// BaseCounts counts nucleotide, ambiguous, gap, and lowercase (soft-masked)
+// bases in t.Seq in a single pass.
+func (t T) BaseCounts() Counts {
+	var n [numClasses]int64
+	var lower int64
+	for _, b := range t.Seq {
+		cl := baseClass[b]
+		n[cl&^classLower]++
+		lower += int64(cl >> 7)
+	}
+	return Counts{
+		A: n[classA], C: n[classC], G: n[classG], T: n[classT], N: n[classN],
+		Gap: n[classGap], Other: n[classOther], Lower: lower,
+	}
+}
+
+// GCContent returns the GC fraction of t.Seq; see [Counts.GCContent].
+func (t T) GCContent() float64 {
+	return t.BaseCounts().GCContent()
+}
+
+// NCount returns the count of ambiguous 'N'/'n' bases in t.Seq.
+func (t T) NCount() int64 {
+	return int64(bytes.Count(t.Seq, []byte{'N'}) + bytes.Count(t.Seq, []byte{'n'}))
+}
+
+// NFraction returns the fraction of non-gap bases that are 'N'/'n', in [0, 1].
+func (t T) NFraction() float64 {
+	nonGap := t.Len() - t.GapCount()
+	if nonGap <= 0 {
+		return 0
+	}
+	return float64(t.NCount()) / float64(nonGap)
+}
+
 // GapCount returns the count of '-' and '.' gap characters in t.Seq.
 func (t T) GapCount() int64 {
-	var n int64
-	for _, b := range t.Seq {
-		if b == '-' || b == '.' {
-			n++
-		}
-	}
-	return n
+	return int64(bytes.Count(t.Seq, []byte{'-'}) + bytes.Count(t.Seq, []byte{'.'}))
 }
 
 // String formats the record in FASTA format wrapped at [DefaultLineWidth]
@@ -239,52 +319,21 @@ func appendSeqLine(dst, src []byte, alpha Alphabet, uppercase bool) ([]byte, err
 	return dst, nil
 }
 
-// ParseRecord parses a single FASTA record from data.
+// ParseRecord parses a single FASTA record from data, using the same rules
+// as [Reader] with its default options. It returns ErrMultipleRecords if
+// data holds more than one record.
 func ParseRecord(data []byte) (T, error) {
-	var rec T
-	var hasHeader bool
-	rest := data
-	for len(rest) > 0 {
-		var line []byte
-		if i := bytes.IndexByte(rest, '\n'); i >= 0 {
-			line = rest[:i]
-			rest = rest[i+1:]
-		} else {
-			line = rest
-			rest = nil
-		}
-		if len(line) > 0 && line[len(line)-1] == '\r' {
-			line = line[:len(line)-1]
-		}
-		if len(line) == 0 {
-			continue
-		}
-		if line[0] == '>' {
-			if hasHeader {
-				return T{}, errors.New("fasta: multiple records in ParseRecord input")
-			}
-			var err error
-			rec.ID, rec.Description, err = parseHeaderLine(line)
-			if err != nil {
-				return T{}, err
-			}
-			hasHeader = true
-			continue
-		}
-		if !hasHeader {
-			if line[0] == ';' || line[0] == '#' {
-				continue
-			}
-			return T{}, ErrUnexpectedSequence
-		}
-		var err error
-		rec.Seq, err = appendSeqLine(rec.Seq, line, AlphabetAny, false)
-		if err != nil {
-			return T{}, err
-		}
-	}
-	if !hasHeader {
+	r := newReader(bytes.NewReader(data), defaultOptions())
+	r.batchBytes = math.MaxInt // so that PopN does not stop after a large first record
+	var items [2]T
+	n, _, err := r.PopN(context.Background(), items[:])
+	switch {
+	case err != nil:
+		return T{}, err
+	case n == 0:
 		return T{}, ErrEmptyHeader
+	case n > 1:
+		return T{}, ErrMultipleRecords
 	}
-	return rec, nil
+	return items[0], nil
 }

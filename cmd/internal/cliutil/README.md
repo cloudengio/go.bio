@@ -69,7 +69,11 @@ Main runs the CLI built by createCLI with signal handling and exit codes:
 func OpenInput(defaultIn io.Reader, path string) (io.Reader, func() error, error)
 ```
 OpenInput opens path (or defaultIn when path == "") and transparently wraps
-gzip-compressed streams detected via magic bytes.
+gzip-compressed streams detected via magic bytes. For owned regular files it
+uses [stream.NewReader] to overlap I/O, gzip decompression, and downstream
+parsing; caller-owned inputs (defaultIn) and non-regular files are not
+prefetched because a stalled producer cannot safely be interrupted on early
+close.
 
 ### Func WithIO
 ```go

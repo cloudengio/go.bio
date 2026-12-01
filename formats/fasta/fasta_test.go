@@ -92,8 +92,9 @@ func TestSequenceMetrics(t *testing.T) {
 	if rec.Len() != 12 || rec.NCount() != 2 || rec.GapCount() != 2 {
 		t.Fatalf("Len=%d NCount=%d GapCount=%d", rec.Len(), rec.NCount(), rec.GapCount())
 	}
-	if math.Abs(rec.GCContent()-0.4) > 1e-9 {
-		t.Fatalf("GCContent() = %v, want 0.4", rec.GCContent())
+	// GC is relative to A, C, G and T/U only: 4 of 8.
+	if math.Abs(rec.GCContent()-0.5) > 1e-9 {
+		t.Fatalf("GCContent() = %v, want 0.5", rec.GCContent())
 	}
 	if math.Abs(rec.NFraction()-0.2) > 1e-9 {
 		t.Fatalf("NFraction() = %v, want 0.2", rec.NFraction())
@@ -310,7 +311,7 @@ func TestStats(t *testing.T) {
 		t.Fatalf("unexpected contiguity stats: N50=%d L50=%d N90=%d L90=%d", s.N50(), s.L50(), s.N90(), s.L90())
 	}
 	if s.MedianLength() != 60 || s.MeanLength() != 60 {
-		t.Fatalf("median=%d mean=%v", s.MedianLength(), s.MeanLength())
+		t.Fatalf("median=%v mean=%v", s.MedianLength(), s.MeanLength())
 	}
 	if math.Abs(s.GCContent()-1.0) > 1e-9 || !strings.Contains(s.String(), "N50=80") {
 		t.Fatalf("unexpected String/GC: %s", s.String())
