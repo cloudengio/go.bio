@@ -6,6 +6,7 @@ package ani
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -14,63 +15,97 @@ import (
 	"cloudeng.io/cmdutil/boolexpr"
 )
 
+// MetricStats summarizes a single metric over the records that report it.
+type MetricStats struct {
+	Records int64   `json:"records"`
+	Min     float64 `json:"min"`
+	Max     float64 `json:"max"`
+	Total   float64 `json:"total"`
+}
+
+// Add incorporates v into the statistics.
+func (m *MetricStats) Add(v float64) {
+	if m.Records == 0 {
+		m.Min, m.Max = v, v
+	} else {
+		m.Min, m.Max = min(m.Min, v), max(m.Max, v)
+	}
+	m.Records++
+	m.Total += v
+}
+
+// Merge combines the statistics from other into m.
+func (m *MetricStats) Merge(other MetricStats) {
+	if other.Records == 0 {
+		return
+	}
+	if m.Records == 0 {
+		*m = other
+		return
+	}
+	m.Records += other.Records
+	m.Total += other.Total
+	m.Min, m.Max = min(m.Min, other.Min), max(m.Max, other.Max)
+}
+
+// Mean returns the arithmetic mean, or 0 if no record reported the metric.
+func (m MetricStats) Mean() float64 {
+	if m.Records == 0 {
+		return 0
+	}
+	return m.Total / float64(m.Records)
+}
+
+// MarshalJSON implements json.Marshaler, adding the mean to the encoded
+// fields.
+func (m MetricStats) MarshalJSON() ([]byte, error) {
+	type plain MetricStats
+	return json.Marshal(struct {
+		plain
+		Mean float64 `json:"mean"`
+	}{plain(m), m.Mean()})
+}
+
+func (m MetricStats) format(name, verb string) string {
+	if m.Records == 0 {
+		return name + ": n/a"
+	}
+	return fmt.Sprintf("%s: min="+verb+" max="+verb+" mean="+verb+" (n=%d)", name, m.Min, m.Max, m.Mean(), m.Records)
+}
+
 // Stats holds summary statistics aggregated over a dataset of ANI records in
-// O(1) memory.
+// O(1) memory. Each metric is summarized only over the records that report
+// it (see T.Metrics), so that, for example, Mash records, which have no
+// alignment fraction, do not count as an alignment fraction of zero.
 type Stats struct {
 	Records     int64 `json:"records"`
 	FilteredOut int64 `json:"filtered_out"`
 	SelfMatches int64 `json:"self_matches"`
 
-	MinANI   float64 `json:"min_ani"`
-	MaxANI   float64 `json:"max_ani"`
-	TotalANI float64 `json:"total_ani"`
-
-	MinAlignFractionQuery   float64 `json:"min_align_fraction_query"`
-	MaxAlignFractionQuery   float64 `json:"max_align_fraction_query"`
-	TotalAlignFractionQuery float64 `json:"total_align_fraction_query"`
-
-	MinAlignFractionRef   float64 `json:"min_align_fraction_ref"`
-	MaxAlignFractionRef   float64 `json:"max_align_fraction_ref"`
-	TotalAlignFractionRef float64 `json:"total_align_fraction_ref"`
-
-	MinDistance   float64 `json:"min_distance"`
-	MaxDistance   float64 `json:"max_distance"`
-	TotalDistance float64 `json:"total_distance"`
+	ANI                MetricStats `json:"ani"`
+	AlignFractionQuery MetricStats `json:"align_fraction_query"`
+	AlignFractionRef   MetricStats `json:"align_fraction_ref"`
+	Distance           MetricStats `json:"distance"`
 }
 
 // Add incorporates rec into the statistics.
 func (s *Stats) Add(rec T) {
-	first := s.Records == 0
 	s.Records++
 	if rec.Query == rec.Reference {
 		s.SelfMatches++
 	}
-
-	s.TotalANI += rec.ANI
-	s.TotalAlignFractionQuery += rec.AlignFractionQuery
-	s.TotalAlignFractionRef += rec.AlignFractionRef
-	s.TotalDistance += rec.Distance
-
-	if first {
-		s.MinANI = rec.ANI
-		s.MaxANI = rec.ANI
-		s.MinAlignFractionQuery = rec.AlignFractionQuery
-		s.MaxAlignFractionQuery = rec.AlignFractionQuery
-		s.MinAlignFractionRef = rec.AlignFractionRef
-		s.MaxAlignFractionRef = rec.AlignFractionRef
-		s.MinDistance = rec.Distance
-		s.MaxDistance = rec.Distance
-		return
+	if rec.Metrics.Has(MetricANI) {
+		s.ANI.Add(rec.ANI)
 	}
-
-	s.MinANI = min(s.MinANI, rec.ANI)
-	s.MaxANI = max(s.MaxANI, rec.ANI)
-	s.MinAlignFractionQuery = min(s.MinAlignFractionQuery, rec.AlignFractionQuery)
-	s.MaxAlignFractionQuery = max(s.MaxAlignFractionQuery, rec.AlignFractionQuery)
-	s.MinAlignFractionRef = min(s.MinAlignFractionRef, rec.AlignFractionRef)
-	s.MaxAlignFractionRef = max(s.MaxAlignFractionRef, rec.AlignFractionRef)
-	s.MinDistance = min(s.MinDistance, rec.Distance)
-	s.MaxDistance = max(s.MaxDistance, rec.Distance)
+	if rec.Metrics.Has(MetricAlignFractionQuery) {
+		s.AlignFractionQuery.Add(rec.AlignFractionQuery)
+	}
+	if rec.Metrics.Has(MetricAlignFractionRef) {
+		s.AlignFractionRef.Add(rec.AlignFractionRef)
+	}
+	if rec.Metrics.Has(MetricDistance) {
+		s.Distance.Add(rec.Distance)
+	}
 }
 
 // Merge combines the statistics from other into s.
@@ -78,72 +113,13 @@ func (s *Stats) Merge(other *Stats) {
 	if other == nil {
 		return
 	}
-	s.FilteredOut += other.FilteredOut
-	if other.Records == 0 {
-		return
-	}
-	wasEmpty := s.Records == 0
 	s.Records += other.Records
+	s.FilteredOut += other.FilteredOut
 	s.SelfMatches += other.SelfMatches
-
-	s.TotalANI += other.TotalANI
-	s.TotalAlignFractionQuery += other.TotalAlignFractionQuery
-	s.TotalAlignFractionRef += other.TotalAlignFractionRef
-	s.TotalDistance += other.TotalDistance
-
-	if wasEmpty {
-		s.MinANI = other.MinANI
-		s.MaxANI = other.MaxANI
-		s.MinAlignFractionQuery = other.MinAlignFractionQuery
-		s.MaxAlignFractionQuery = other.MaxAlignFractionQuery
-		s.MinAlignFractionRef = other.MinAlignFractionRef
-		s.MaxAlignFractionRef = other.MaxAlignFractionRef
-		s.MinDistance = other.MinDistance
-		s.MaxDistance = other.MaxDistance
-		return
-	}
-	s.MinANI = min(s.MinANI, other.MinANI)
-	s.MaxANI = max(s.MaxANI, other.MaxANI)
-	s.MinAlignFractionQuery = min(s.MinAlignFractionQuery, other.MinAlignFractionQuery)
-	s.MaxAlignFractionQuery = max(s.MaxAlignFractionQuery, other.MaxAlignFractionQuery)
-	s.MinAlignFractionRef = min(s.MinAlignFractionRef, other.MinAlignFractionRef)
-	s.MaxAlignFractionRef = max(s.MaxAlignFractionRef, other.MaxAlignFractionRef)
-	s.MinDistance = min(s.MinDistance, other.MinDistance)
-	s.MaxDistance = max(s.MaxDistance, other.MaxDistance)
-}
-
-// MeanANI returns the arithmetic mean of ANI across all included records.
-func (s *Stats) MeanANI() float64 {
-	if s.Records == 0 {
-		return 0
-	}
-	return s.TotalANI / float64(s.Records)
-}
-
-// MeanAlignFractionQuery returns the mean query alignment fraction across all
-// included records.
-func (s *Stats) MeanAlignFractionQuery() float64 {
-	if s.Records == 0 {
-		return 0
-	}
-	return s.TotalAlignFractionQuery / float64(s.Records)
-}
-
-// MeanAlignFractionRef returns the mean reference alignment fraction across all
-// included records.
-func (s *Stats) MeanAlignFractionRef() float64 {
-	if s.Records == 0 {
-		return 0
-	}
-	return s.TotalAlignFractionRef / float64(s.Records)
-}
-
-// MeanDistance returns the mean distance across all included records.
-func (s *Stats) MeanDistance() float64 {
-	if s.Records == 0 {
-		return 0
-	}
-	return s.TotalDistance / float64(s.Records)
+	s.ANI.Merge(other.ANI)
+	s.AlignFractionQuery.Merge(other.AlignFractionQuery)
+	s.AlignFractionRef.Merge(other.AlignFractionRef)
+	s.Distance.Merge(other.Distance)
 }
 
 // String returns a human-readable summary of the statistics.
@@ -156,10 +132,10 @@ func (s *Stats) String() string {
 	if s.SelfMatches > 0 {
 		fmt.Fprintf(&sb, "\nself_matches: %d", s.SelfMatches)
 	}
-	fmt.Fprintf(&sb, "\nani: min=%.4f max=%.4f mean=%.4f", s.MinANI, s.MaxANI, s.MeanANI())
-	fmt.Fprintf(&sb, "\naf_query: min=%.2f max=%.2f mean=%.2f", s.MinAlignFractionQuery, s.MaxAlignFractionQuery, s.MeanAlignFractionQuery())
-	fmt.Fprintf(&sb, "\naf_ref: min=%.2f max=%.2f mean=%.2f", s.MinAlignFractionRef, s.MaxAlignFractionRef, s.MeanAlignFractionRef())
-	fmt.Fprintf(&sb, "\ndistance: min=%.6f max=%.6f mean=%.6f", s.MinDistance, s.MaxDistance, s.MeanDistance())
+	sb.WriteString("\n" + s.ANI.format("ani", "%.4f"))
+	sb.WriteString("\n" + s.AlignFractionQuery.format("af_query", "%.2f"))
+	sb.WriteString("\n" + s.AlignFractionRef.format("af_ref", "%.2f"))
+	sb.WriteString("\n" + s.Distance.format("distance", "%.6f"))
 	return sb.String()
 }
 

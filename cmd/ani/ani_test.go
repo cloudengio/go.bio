@@ -63,8 +63,9 @@ func TestFilterCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(string(got), "q1.fa\tref1.fa\t98.5000") {
-		t.Fatalf("unexpected filter output:\n%s", got)
+	// The header and matching lines are written unchanged.
+	if want := "Ref_file\tQuery_file\tANI\tAlign_fraction_ref\tAlign_fraction_query\nref1.fa\tq1.fa\t98.5\t90.0\t92.0\n"; string(got) != want {
+		t.Fatalf("unexpected filter output:\n%s\nwant:\n%s", got, want)
 	}
 
 	// Self-overwrite must be refused and input preserved.
@@ -141,18 +142,72 @@ func TestStatsCLI(t *testing.T) {
 
 	out.Reset()
 	cli = createCLI(strings.NewReader(testSkaniData), &out, &errOut)
-	if err := cli.DispatchWithArgs(ctx, "ani", "stats", "--output-format=json"); err != nil {
+	if err := cli.DispatchWithArgs(ctx, "ani", "stats", "--format=json"); err != nil {
 		t.Fatalf("stats json failed: %v", err)
 	}
 	var parsed struct {
-		Records int64   `json:"records"`
-		MeanANI float64 `json:"mean_ani"`
+		Records int64 `json:"records"`
+		ANI     struct {
+			Mean float64 `json:"mean"`
+		} `json:"ani"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
 		t.Fatalf("invalid json: %v\n%s", err, out.String())
 	}
-	if parsed.Records != 3 || parsed.MeanANI == 0 {
+	if parsed.Records != 3 || parsed.ANI.Mean == 0 {
 		t.Fatalf("unexpected json stats: %+v", parsed)
+	}
+}
+
+func TestFilterFormats(t *testing.T) {
+	ctx := context.Background()
+	run := func(in string, args ...string) (string, error) {
+		var out, errOut bytes.Buffer
+		err := createCLI(strings.NewReader(in), &out, &errOut).DispatchWithArgs(ctx, "ani", append([]string{"filter"}, args...)...)
+		return out.String(), err
+	}
+
+	// Comments and the header are preserved; mash column order is kept.
+	mash := "# mash dist\nref1.fa\tq1.fa\t0.02\t1e-50\t800/1000\nref2.fa\tq1.fa\t0.20\t0.01\t100/1000\n"
+	got, err := run(mash, "--expr=ani=>95")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "# mash dist\nref1.fa\tq1.fa\t0.02\t1e-50\t800/1000\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	// The header is written even if no records match.
+	if got, err = run(testSkaniData, "--expr=ani=>100"); err != nil || got != "Ref_file\tQuery_file\tANI\tAlign_fraction_ref\tAlign_fraction_query\n" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+
+	// --normalize writes a fixed 5-column table that reads back as BLAST.
+	got, err = run(mash, "--expr=ani=>0", "--normalize")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := normalizedHeader + "q1.fa\tref1.fa\t98.0000\tNA\tNA\nq1.fa\tref2.fa\t80.0000\tNA\tNA\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	var statsOut, errOut bytes.Buffer
+	if err := createCLI(strings.NewReader(got), &statsOut, &errOut).DispatchWithArgs(ctx, "ani", "stats"); err != nil {
+		t.Fatalf("stats on normalized output: %v", err)
+	}
+	if !strings.Contains(statsOut.String(), "records: 2") || !strings.Contains(statsOut.String(), "af_query: n/a") {
+		t.Fatalf("unexpected stats:\n%s", statsOut.String())
+	}
+
+	// Ambiguous input requires --input-format.
+	ambiguous := "q1\tr1\t98.5\t90\t92\n"
+	if _, err := run(ambiguous, "--expr=ani=>0"); err == nil {
+		t.Fatal("expected an error for ambiguous input")
+	}
+	if got, err := run(ambiguous, "--expr=af-ref=92", "--input-format=blast"); err != nil || got != ambiguous {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if _, err := run(ambiguous, "--expr=ani=>0", "--input-format=nope"); err == nil {
+		t.Fatal("expected an error for an unknown input format")
 	}
 }
 

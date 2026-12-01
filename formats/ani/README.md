@@ -25,13 +25,33 @@ const (
 
 
 
+## Variables
+### ErrTooFewFields, ErrEmptyField, ErrInvalidHeader, ErrHeaderRequired, ErrInvalidNumber, ErrInvalidCSV, ErrUnknownFormat, ErrAmbiguousFormat
+```go
+ErrTooFewFields = errors.New("too few fields")
+ErrEmptyField = errors.New("empty required field")
+ErrInvalidHeader = errors.New("invalid header")
+ErrHeaderRequired = errors.New("format requires a header line")
+ErrInvalidNumber = errors.New("invalid number")
+ErrInvalidCSV = errors.New("invalid CSV")
+ErrUnknownFormat = errors.New("unknown format")
+ErrAmbiguousFormat = errors.New("ambiguous format: the 4th and 5th columns may be fastANI fragment counts or alignment fractions; specify the format explicitly")
+
+```
+Sentinel errors returned (wrapped) by the ANI parsers. Use errors.Is to test
+for them.
+
+
+
 ## Functions
 ### Func Iter
 ```go
 func Iter(ctx context.Context, r io.Reader, opts ...Option) iter.Seq2[T, error]
 ```
 Iter returns an iterator over the ANI records read from r. If an error
-occurs, it is yielded with a zero T as the final element.
+occurs, it is yielded with a zero T as the final element. The iterator is
+single-use: since it consumes r, ranging over it a second time continues
+from wherever the previous range stopped rather than restarting.
 
 ### Func NewFilterParser
 ```go
@@ -39,8 +59,10 @@ func NewFilterParser() *boolexpr.Parser
 ```
 NewFilterParser returns a [boolexpr.Parser] pre-populated with operands for
 filtering ANI records:
-  - query=<glob>, query-re=<regexp>: match Query
-  - ref=<glob>, ref-re=<regexp>: match Reference
+  - query=<glob>, query-re=<regexp>: match Query (globs allow * and ? to
+    match '/')
+  - ref=<glob>, ref-re=<regexp>: match Reference (globs allow * and ? to
+    match '/')
   - format=<fastani|skani|blast|mummer|mash|sourmash>: match Format
   - ani=[op]<float>: compare ANI percentage (0..100)
   - af-query=[op]<float>, af-ref=[op]<float>: compare alignment fraction (%)
@@ -50,6 +72,10 @@ filtering ANI records:
     fragments
   - hashes=[op]<int>, total-hashes=[op]<int>: compare Mash hashes
   - self=<true|false>: match self-comparisons (Query == Reference)
+
+The numeric operands never match a record that does not report the metric
+(see T.Metrics); for example af-query=<50 does not match Mash records,
+which have no alignment fraction.
 
 ### Func NewScanner
 ```go
@@ -78,7 +104,13 @@ Format identifies the ANI tool/file format.
 ### FormatAuto, FormatFastANI, FormatSkani, FormatBLAST, FormatMUMmer, FormatMash, FormatSourmash
 ```go
 const (
-	// FormatAuto automatically detects the ANI format from the input.
+	// FormatAuto detects the ANI format from the first non-comment line of
+	// the input. Headered formats (skani, sourmash and BLAST/MUMmer tables
+	// with a header) are detected reliably. Headerless 5-column tables are
+	// ambiguous: a line whose 4th and 5th columns are integers that are both
+	// at most 100 may be either fastANI fragment counts or BLAST/MUMmer
+	// alignment fractions, and is rejected with ErrAmbiguousFormat; use an
+	// explicit format for such input.
 	FormatAuto Format = "auto"
 	// FormatFastANI is the 5-column tab-delimited output of fastANI.
 	FormatFastANI Format = "fastani"
@@ -100,9 +132,102 @@ const (
 ### Functions
 
 ```go
+func Formats() []Format
+```
+Formats returns all supported formats, including FormatAuto, in a fixed
+order.
+
+
+```go
 func ParseFormat(s string) (Format, error)
 ```
-ParseFormat parses a format name string.
+ParseFormat parses a format name string. The empty string is treated as
+FormatAuto.
+
+
+
+
+### Type MetricStats
+```go
+type MetricStats struct {
+	Records int64   `json:"records"`
+	Min     float64 `json:"min"`
+	Max     float64 `json:"max"`
+	Total   float64 `json:"total"`
+}
+```
+MetricStats summarizes a single metric over the records that report it.
+
+### Methods
+
+```go
+func (m *MetricStats) Add(v float64)
+```
+Add incorporates v into the statistics.
+
+
+```go
+func (m MetricStats) MarshalJSON() ([]byte, error)
+```
+MarshalJSON implements json.Marshaler, adding the mean to the encoded
+fields.
+
+
+```go
+func (m MetricStats) Mean() float64
+```
+Mean returns the arithmetic mean, or 0 if no record reported the metric.
+
+
+```go
+func (m *MetricStats) Merge(other MetricStats)
+```
+Merge combines the statistics from other into m.
+
+
+
+
+### Type Metrics
+```go
+type Metrics uint8
+```
+Metrics is a set of flags recording which metrics a record actually carries.
+Formats such as Mash and sourmash do not report alignment fractions,
+and headered tables may contain NA values; such metrics are left at zero in
+T and are not set in T.Metrics.
+
+### Constants
+### MetricANI, MetricAlignFractionQuery, MetricAlignFractionRef, MetricDistance, MetricFragments, MetricPValue, MetricHashes
+```go
+const (
+	// MetricANI is set when T.ANI was reported (or, for Mash, derived from
+	// the distance).
+	MetricANI Metrics = 1 << iota
+	// MetricAlignFractionQuery is set when T.AlignFractionQuery was reported.
+	MetricAlignFractionQuery
+	// MetricAlignFractionRef is set when T.AlignFractionRef was reported.
+	MetricAlignFractionRef
+	// MetricDistance is set when T.Distance was reported or derived from ANI.
+	MetricDistance
+	// MetricFragments is set when T.AlignedFragments and T.TotalFragments
+	// were reported.
+	MetricFragments
+	// MetricPValue is set when T.PValue was reported.
+	MetricPValue
+	// MetricHashes is set when T.MatchingHashes and T.TotalHashes were
+	// reported.
+	MetricHashes
+)
+```
+
+
+
+### Methods
+
+```go
+func (m Metrics) Has(metrics Metrics) bool
+```
+Has reports whether all of the metrics in m are set.
 
 
 
@@ -151,6 +276,13 @@ Zero disables prefetching.
 
 
 ```go
+func WithRawRecords(raw bool) Option
+```
+WithRawRecords controls whether each record's unparsed input is stored in
+T.Raw. It is off by default since it costs an allocation per record.
+
+
+```go
 func WithStreamOptions(opts ...stream.Option) Option
 ```
 WithStreamOptions appends additional stream.Option values to the underlying
@@ -166,8 +298,8 @@ type Reader struct {
 }
 ```
 Reader reads and parses ANI records from an io.Reader in batches suitable
-for cloudeng.io/algo/container/stream. A Reader is not safe for concurrent
-use.
+for cloudeng.io/algo/container/stream. Empty lines and lines starting with
+'#' are skipped. A Reader is not safe for concurrent use.
 
 ### Functions
 
@@ -181,10 +313,41 @@ NewReader returns a new Reader that reads ANI records from r.
 ### Methods
 
 ```go
+func (r *Reader) Format() Format
+```
+Format returns the input format, which for FormatAuto is the detected format
+once the first non-comment line has been read.
+
+
+```go
+func (r *Reader) Header() []byte
+```
+Header returns the lines that preceded the first record: any '#' comment
+lines and the format's header line, each terminated by a newline. It is
+complete once PopN has returned the first record or reported the end of the
+input, and is not modified thereafter. Comment lines that follow the first
+record are not included.
+
+
+```go
+func (r *Reader) Iter(ctx context.Context) iter.Seq2[T, error]
+```
+Iter returns a single-use iterator over the records read by r; see [Iter].
+
+
+```go
 func (r *Reader) PopN(ctx context.Context, items []T) (int, bool, error)
 ```
 PopN implements [stream.PopN] by parsing up to len(items) ANI records from
 the underlying reader.
+
+
+```go
+func (r *Reader) Scanner() *stream.Scanner[T]
+```
+Scanner returns a [stream.Scanner] that streams the records read by r,
+configured with the batch size and stream options r was created with.
+Callers must call Close on the returned Scanner when done.
 
 
 
@@ -192,29 +355,20 @@ the underlying reader.
 ### Type Stats
 ```go
 type Stats struct {
-	Records     int64
-	FilteredOut int64
-	SelfMatches int64
+	Records     int64 `json:"records"`
+	FilteredOut int64 `json:"filtered_out"`
+	SelfMatches int64 `json:"self_matches"`
 
-	MinANI   float64
-	MaxANI   float64
-	TotalANI float64
-
-	MinAlignFractionQuery   float64
-	MaxAlignFractionQuery   float64
-	TotalAlignFractionQuery float64
-
-	MinAlignFractionRef   float64
-	MaxAlignFractionRef   float64
-	TotalAlignFractionRef float64
-
-	MinDistance   float64
-	MaxDistance   float64
-	TotalDistance float64
+	ANI                MetricStats `json:"ani"`
+	AlignFractionQuery MetricStats `json:"align_fraction_query"`
+	AlignFractionRef   MetricStats `json:"align_fraction_ref"`
+	Distance           MetricStats `json:"distance"`
 }
 ```
 Stats holds summary statistics aggregated over a dataset of ANI records in
-O(1) memory.
+O(1) memory. Each metric is summarized only over the records that report it
+(see T.Metrics), so that, for example, Mash records, which have no alignment
+fraction, do not count as an alignment fraction of zero.
 
 ### Functions
 
@@ -239,32 +393,6 @@ optionally filtering records before aggregation.
 func (s *Stats) Add(rec T)
 ```
 Add incorporates rec into the statistics.
-
-
-```go
-func (s *Stats) MeanANI() float64
-```
-MeanANI returns the arithmetic mean of ANI across all included records.
-
-
-```go
-func (s *Stats) MeanAlignFractionQuery() float64
-```
-MeanAlignFractionQuery returns the mean query alignment fraction across all
-included records.
-
-
-```go
-func (s *Stats) MeanAlignFractionRef() float64
-```
-MeanAlignFractionRef returns the mean reference alignment fraction across
-all included records.
-
-
-```go
-func (s *Stats) MeanDistance() float64
-```
-MeanDistance returns the mean distance across all included records.
 
 
 ```go
@@ -330,6 +458,10 @@ type T struct {
 	TotalHashes        int64   // Mash total hashes
 	QueryName          string  // Optional display/sequence name (e.g. skani Query_name)
 	RefName            string  // Optional display/sequence name (e.g. skani Ref_name)
+	Metrics            Metrics // The metrics present in this record
+	// Raw is the unparsed input record without its line ending. It is set
+	// only when the record was read with WithRawRecords(true).
+	Raw string
 }
 ```
 T represents a single pairwise ANI comparison record.
@@ -339,9 +471,12 @@ T represents a single pairwise ANI comparison record.
 ```go
 func ParseLine(format Format, line []byte) (T, error)
 ```
-ParseLine parses a single data line in the specified format. Headered
-formats (skani, sourmash) use default column positions when parsed
-standalone; use [NewScanner] or [Iter] for full header-driven parsing.
+ParseLine parses a single data line in the specified format. FastANI,
+Mash, skani, BLAST and MUMmer lines are parsed using their default column
+positions; FormatSourmash has no positional layout and always returns
+ErrHeaderRequired. With FormatAuto the format is detected from line,
+and a header line returns ErrInvalidHeader. Use [NewReader], [NewScanner] or
+[Iter] for header-driven parsing.
 
 
 
@@ -350,22 +485,25 @@ standalone; use [NewScanner] or [Iter] for full header-driven parsing.
 ```go
 func (t T) AppendText(b []byte) ([]byte, error)
 ```
-AppendText appends a tab-delimited representation of the record to b,
-implementing encoding.TextAppender.
+AppendText appends a normalized, tab-delimited summary of the record to b
+without a trailing newline, implementing encoding.TextAppender. The columns
+are always Query, Reference, ANI, AlignFractionQuery and AlignFractionRef,
+with missing metrics written as NA. This is not the record's original
+format; use Raw with WithRawRecords to reproduce the input.
 
 
 ```go
 func (t T) Filter(expr boolexpr.T) bool
 ```
 Filter evaluates expr against the ANI record, returning true if it matches
-and false otherwise.
+and false otherwise. Callers filtering many records should declare the
+record outside their loop and call expr.Eval(&rec) directly to avoid copies.
 
 
 ```go
 func (t T) String() string
 ```
-String formats the record as a tab-delimited summary line (Query, Reference,
-ANI, AlignFractionQuery, AlignFractionRef) without a trailing newline.
+String formats the record as a tab-delimited summary line; see AppendText.
 
 
 

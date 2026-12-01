@@ -82,7 +82,7 @@ func ParseCmpPrefix(s string) (CmpOp, string) {
 }
 
 // CompareOrdered compares lhs and rhs using op.
-func CompareOrdered[N int64 | float64](lhs, rhs N, op CmpOp) bool {
+func CompareOrdered[N Number](lhs, rhs N, op CmpOp) bool {
 	switch op {
 	case CmpEq:
 		return lhs == rhs
@@ -232,83 +232,83 @@ func (op regexpOperand[R]) Eval(v any) bool {
 	return op.re.MatchString(op.field(rec))
 }
 
-type intOperand[R any] struct {
+// Number is the set of numeric types supported by the comparison operands.
+type Number interface{ int64 | float64 }
+
+type numOperand[R any, N Number] struct {
 	BaseOperand[R]
-	field func(*R) int64
+	field func(*R) (N, bool)
+	kind  string
 	op    CmpOp
-	rhs   int64
+	rhs   N
 }
 
-// NewIntOperand returns an operand factory performing ordered int64 comparisons.
-func NewIntOperand[R any](desc string, field func(*R) int64) func(name, val string) boolexpr.Operand {
+func newNumOperand[R any, N Number](kind, desc string, field func(*R) (N, bool)) func(name, val string) boolexpr.Operand {
 	return func(name, val string) boolexpr.Operand {
-		return intOperand[R]{
+		return numOperand[R, N]{
 			BaseOperand: BaseOperand[R]{
 				Name: name,
 				Val:  val,
-				Doc:  name + "=[==|!=|>=|<=|>|<]<int> compares " + desc,
+				Doc:  name + "=[==|!=|>=|<=|>|<]<" + kind + "> compares " + desc,
 			},
 			field: field,
+			kind:  kind,
 		}
 	}
 }
 
-func (op intOperand[R]) Prepare() (boolexpr.Operand, error) {
-	cmp, numStr := ParseCmpPrefix(op.Val)
-	v, err := strconv.ParseInt(numStr, 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf("%s: invalid integer %q: %w", op.Name, op.Val, err)
-	}
-	op.op = cmp
-	op.rhs = v
-	return op, nil
-}
-
-func (op intOperand[R]) Eval(v any) bool {
-	rec, ok := ExtractRecord[R](v)
-	if !ok {
-		return false
-	}
-	return CompareOrdered(op.field(rec), op.rhs, op.op)
-}
-
-type floatOperand[R any] struct {
-	BaseOperand[R]
-	field func(*R) float64
-	op    CmpOp
-	rhs   float64
+// NewIntOperand returns an operand factory performing ordered int64 comparisons.
+func NewIntOperand[R any](desc string, field func(*R) int64) func(name, val string) boolexpr.Operand {
+	return newNumOperand[R]("int", desc, func(r *R) (int64, bool) { return field(r), true })
 }
 
 // NewFloatOperand returns an operand factory performing ordered float64
 // comparisons.
 func NewFloatOperand[R any](desc string, field func(*R) float64) func(name, val string) boolexpr.Operand {
-	return func(name, val string) boolexpr.Operand {
-		return floatOperand[R]{
-			BaseOperand: BaseOperand[R]{
-				Name: name,
-				Val:  val,
-				Doc:  name + "=[==|!=|>=|<=|>|<]<float> compares " + desc,
-			},
-			field: field,
-		}
-	}
+	return newNumOperand[R]("float", desc, func(r *R) (float64, bool) { return field(r), true })
 }
 
-func (op floatOperand[R]) Prepare() (boolexpr.Operand, error) {
+// NewOptionalIntOperand is like NewIntOperand for a field that a record may
+// not carry: field returns false when the value is missing, in which case
+// the operand never matches, whatever the comparison.
+func NewOptionalIntOperand[R any](desc string, field func(*R) (int64, bool)) func(name, val string) boolexpr.Operand {
+	return newNumOperand[R]("int", desc, field)
+}
+
+// NewOptionalFloatOperand is like NewFloatOperand for a field that a record
+// may not carry: field returns false when the value is missing, in which
+// case the operand never matches, whatever the comparison.
+func NewOptionalFloatOperand[R any](desc string, field func(*R) (float64, bool)) func(name, val string) boolexpr.Operand {
+	return newNumOperand[R]("float", desc, field)
+}
+
+func (op numOperand[R, N]) Prepare() (boolexpr.Operand, error) {
 	cmp, numStr := ParseCmpPrefix(op.Val)
-	v, err := strconv.ParseFloat(numStr, 64)
-	if err != nil {
-		return nil, fmt.Errorf("%s: invalid float %q: %w", op.Name, op.Val, err)
+	var rhs N
+	switch p := any(&rhs).(type) {
+	case *int64:
+		v, err := strconv.ParseInt(numStr, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("%s: invalid integer %q: %w", op.Name, op.Val, err)
+		}
+		*p = v
+	case *float64:
+		v, err := strconv.ParseFloat(numStr, 64)
+		if err != nil {
+			return nil, fmt.Errorf("%s: invalid float %q: %w", op.Name, op.Val, err)
+		}
+		*p = v
 	}
 	op.op = cmp
-	op.rhs = v
+	op.rhs = rhs
 	return op, nil
 }
 
-func (op floatOperand[R]) Eval(v any) bool {
+func (op numOperand[R, N]) Eval(v any) bool {
 	rec, ok := ExtractRecord[R](v)
 	if !ok {
 		return false
 	}
-	return CompareOrdered(op.field(rec), op.rhs, op.op)
+	lhs, ok := op.field(rec)
+	return ok && CompareOrdered(lhs, op.rhs, op.op)
 }

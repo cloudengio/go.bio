@@ -6,7 +6,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 
@@ -15,25 +14,11 @@ import (
 	"cloudeng.io/cmdutil/flags"
 )
 
-type outputFormat string
-
-const (
-	formatText outputFormat = "text"
-	formatJSON outputFormat = "json"
-)
-
-func (outputFormat) EnumValues() map[string]outputFormat {
-	return map[string]outputFormat{
-		"text": formatText,
-		"json": formatJSON,
-	}
-}
-
 type statsFlags struct {
-	Expr         string                   `subcmd:"expr,,optional boolean filter expression applied before computing statistics"`
-	Format       flags.Enum[inputFormat]  `subcmd:"format,auto,'input format: auto, fastani, skani, blast, mummer, mash, or sourmash'"`
-	OutputFormat flags.Enum[outputFormat] `subcmd:"output-format,text,output format: text or json"`
-	Output       string                   `subcmd:"output,,output file path (defaults to stdout)"`
+	Expr        string                           `subcmd:"expr,,optional boolean filter expression applied before computing statistics"`
+	InputFormat flags.Enum[inputFormat]          `subcmd:"input-format,auto,'input format: auto or one of the formats accepted by the format= operand (see ani operands); auto rejects a headerless 5-column table whose last two columns are integers no greater than 100 as ambiguous between fastANI and BLAST/MUMmer'"`
+	Format      flags.Enum[cliutil.OutputFormat] `subcmd:"format,text,output format: text or json"`
+	Output      string                           `subcmd:"output,,output file path (defaults to stdout)"`
 }
 
 type statsCommand struct {
@@ -41,46 +26,23 @@ type statsCommand struct {
 	out io.Writer
 }
 
-type statsJSON struct {
-	ani.Stats
-	MeanANI                float64 `json:"mean_ani"`
-	MeanAlignFractionQuery float64 `json:"mean_align_fraction_query"`
-	MeanAlignFractionRef   float64 `json:"mean_align_fraction_ref"`
-	MeanDistance           float64 `json:"mean_distance"`
-}
-
 func (c *statsCommand) run(ctx context.Context, values any, args []string) error {
 	sf := values.(*statsFlags)
-
 	opts := []ani.StatsOption{
-		ani.WithANIOptions(ani.WithFormat(ani.Format(sf.Format.Value))),
+		ani.WithANIOptions(ani.WithFormat(ani.Format(sf.InputFormat.Value))),
 	}
 	if sf.Expr != "" {
 		opts = append(opts, ani.WithFilterExpr(sf.Expr))
 	}
-
 	return cliutil.WithIO(c.in, c.out, args, sf.Output, func(in io.Reader, out io.Writer) error {
 		s, err := ani.ComputeStats(ctx, in, opts...)
 		if err != nil {
 			return err
 		}
-		return writeStats(out, &s, sf.OutputFormat.Value)
-	})
-}
-
-func writeStats(out io.Writer, s *ani.Stats, format outputFormat) error {
-	if format == formatJSON {
-		payload := statsJSON{
-			Stats:                  *s,
-			MeanANI:                s.MeanANI(),
-			MeanAlignFractionQuery: s.MeanAlignFractionQuery(),
-			MeanAlignFractionRef:   s.MeanAlignFractionRef(),
-			MeanDistance:           s.MeanDistance(),
+		if sf.Format.Value == cliutil.OutputJSON {
+			return cliutil.WriteJSON(out, s)
 		}
-		enc := json.NewEncoder(out)
-		enc.SetIndent("", "  ")
-		return enc.Encode(payload)
-	}
-	_, err := fmt.Fprintln(out, s.String())
-	return err
+		_, err = fmt.Fprintln(out, s.String())
+		return err
+	})
 }

@@ -329,7 +329,7 @@ func TestStats(t *testing.T) {
 	if s.Records != 1 || s.FilteredOut != 1 || s.SelfMatches != 0 {
 		t.Fatalf("unexpected filtered stats: %+v", s)
 	}
-	if math.Abs(s.MeanANI()-98.5) > 1e-9 || !strings.Contains(s.String(), "filtered out: 1") {
+	if math.Abs(s.ANI.Mean()-98.5) > 1e-9 || !strings.Contains(s.String(), "filtered out: 1") {
 		t.Fatalf("unexpected String/MeanANI: %s", s.String())
 	}
 
@@ -339,7 +339,7 @@ func TestStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sAll.Records != 2 || math.Abs(sAll.MeanANI()-89.675) > 1e-9 {
+	if sAll.Records != 2 || math.Abs(sAll.ANI.Mean()-89.675) > 1e-9 {
 		t.Fatalf("unexpected skani stats: %+v", sAll)
 	}
 

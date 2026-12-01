@@ -6,28 +6,43 @@ package ani
 
 import (
 	"bytes"
-	"encoding/csv"
 	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 
 	"cloudeng.io/bio/formats/internal/textstream"
 )
 
+// Sentinel errors returned (wrapped) by the ANI parsers. Use errors.Is to
+// test for them.
 var (
-	errTooFewFields = errors.New("too few fields")
-	errEmptyField   = errors.New("empty required field")
+	ErrTooFewFields    = errors.New("too few fields")
+	ErrEmptyField      = errors.New("empty required field")
+	ErrInvalidHeader   = errors.New("invalid header")
+	ErrHeaderRequired  = errors.New("format requires a header line")
+	ErrInvalidNumber   = errors.New("invalid number")
+	ErrInvalidCSV      = errors.New("invalid CSV")
+	ErrUnknownFormat   = errors.New("unknown format")
+	ErrAmbiguousFormat = errors.New("ambiguous format: the 4th and 5th columns may be fastANI fragment counts or alignment fractions; specify the format explicitly")
 )
 
-// ParseLine parses a single data line in the specified format. Headered formats
-// (skani, sourmash) use default column positions when parsed standalone; use
-// [NewScanner] or [Iter] for full header-driven parsing.
+// ParseLine parses a single data line in the specified format. FastANI,
+// Mash, skani, BLAST and MUMmer lines are parsed using their default column
+// positions; FormatSourmash has no positional layout and always returns
+// ErrHeaderRequired. With FormatAuto the format is detected from line, and a
+// header line returns ErrInvalidHeader. Use [NewReader], [NewScanner] or
+// [Iter] for header-driven parsing.
 func ParseLine(format Format, line []byte) (T, error) {
 	line = textstream.TrimLineEnding(line)
 	if format == FormatAuto {
-		f, _ := detectFormat(line)
+		f, isHeader, err := detectFormat(line)
+		if err != nil {
+			return T{}, err
+		}
+		if isHeader {
+			return T{}, fmt.Errorf("%w: ParseLine cannot parse a header line", ErrInvalidHeader)
+		}
 		format = f
 	}
 	p := newLineParser(format, nil)
@@ -41,11 +56,12 @@ const (
 	colQuery
 	colRef
 	colANI
-	colANI2 // e.g. ANI2->1 in ANIcalculator
+	colANI2   // e.g. ANI2->1 in ANIcalculator
+	colANIAlt // used as colANI only if there is no other ANI column
 	colAFQuery
 	colAFRef
-	colAlignedFrags
-	colTotalFrags
+	colAlignedFr // aligned fragments
+	colTotalFr   // total fragments
 	colDistance
 	colPValue
 	colHashes
@@ -54,13 +70,14 @@ const (
 )
 
 type lineParser struct {
-	format     Format
-	delim      byte
-	hasHeader  bool
-	roles      []colRole
-	intern     *textstream.Interner
-	csvScratch strings.Reader
-	csvReader  *csv.Reader
+	format    Format
+	delim     byte
+	hasHeader bool
+	aniScale  float64 // multiplier applied to header-driven ANI values
+	roles     []colRole
+	intern    *textstream.Interner
+	fields    [][]byte // reused by splitFields
+	scratch   []byte   // reused for unescaped CSV fields
 }
 
 func newLineParser(format Format, in *textstream.Interner) *lineParser {
@@ -73,44 +90,49 @@ func newLineParser(format Format, in *textstream.Interner) *lineParser {
 
 func (p *lineParser) configureFormat(f Format) {
 	p.format = f
+	p.delim = '\t'
+	p.aniScale = 1
 	if f == FormatSourmash {
+		// sourmash always reports ANI as a fraction in [0, 1].
 		p.delim = ','
-	} else {
-		p.delim = '\t'
+		p.aniScale = 100
 	}
 }
 
-func detectFormat(line []byte) (Format, bool) {
+func detectFormat(line []byte) (Format, bool, error) {
 	if bytes.IndexByte(line, '\t') < 0 && bytes.IndexByte(line, ',') >= 0 {
 		lower := strings.ToLower(string(line))
-		if strings.Contains(lower, "similarity") || strings.Contains(lower, "ani") || strings.Contains(lower, "name") {
-			return FormatSourmash, true
-		}
-		return FormatSourmash, false
+		isHeader := strings.Contains(lower, "ani") || strings.Contains(lower, "similarity") || strings.Contains(lower, "name")
+		return FormatSourmash, isHeader, nil
 	}
-	return detectTabFormat(splitTabs(line))
+	return detectTabFormat(splitTabs(nil, line))
 }
 
-func detectTabFormat(fields [][]byte) (Format, bool) {
-	if len(fields) == 0 {
-		return FormatFastANI, false
-	}
+func detectTabFormat(fields [][]byte) (Format, bool, error) {
 	if len(fields) >= 3 && string(fields[0]) == "Ref_file" && string(fields[1]) == "Query_file" {
-		return FormatSkani, true
+		return FormatSkani, true, nil
 	}
 	if isTabularHeader(fields) {
-		return FormatBLAST, true
+		return FormatBLAST, true, nil
 	}
 	if len(fields) >= 5 && bytes.IndexByte(fields[4], '/') >= 0 {
-		return FormatMash, false
+		return FormatMash, false, nil
 	}
-	if len(fields) >= 5 && isIntBytes(fields[3]) && isIntBytes(fields[4]) {
-		return FormatFastANI, false
+	if len(fields) == 5 && isIntBytes(fields[3]) && isIntBytes(fields[4]) {
+		aligned, err1 := strconv.ParseInt(string(fields[3]), 10, 64)
+		total, err2 := strconv.ParseInt(string(fields[4]), 10, 64)
+		switch {
+		case err1 != nil || err2 != nil || total == 0 || aligned > total:
+			// fastANI always reports 0 < aligned <= total.
+			return FormatBLAST, false, nil
+		case total <= 100:
+			// Could equally be integer alignment percentages.
+			return "", false, ErrAmbiguousFormat
+		default:
+			return FormatFastANI, false, nil
+		}
 	}
-	if len(fields) >= 3 {
-		return FormatBLAST, false
-	}
-	return FormatFastANI, false
+	return FormatBLAST, false, nil
 }
 
 func isIntBytes(b []byte) bool {
@@ -131,16 +153,18 @@ func isTabularHeader(fields [][]byte) bool {
 	}
 	f0 := strings.ToLower(string(fields[0]))
 	f1 := strings.ToLower(string(fields[1]))
-	if (f0 == "query" || f0 == "query_id" || f0 == "genome1" || f0 == "ref" || f0 == "reference") &&
-		(f1 == "reference" || f1 == "ref" || f1 == "subject" || f1 == "genome2" || f1 == "query") {
-		return true
-	}
-	return false
+	return (f0 == "query" || f0 == "query_id" || f0 == "genome1" || f0 == "ref" || f0 == "reference") &&
+		(f1 == "reference" || f1 == "ref" || f1 == "subject" || f1 == "genome2" || f1 == "query")
 }
 
+// initFromFirstLine configures the parser from the first non-comment line,
+// reporting whether that line is a header.
 func (p *lineParser) initFromFirstLine(line []byte) (isHeader bool, err error) {
 	if p.format == FormatAuto {
-		f, hdr := detectFormat(line)
+		f, hdr, err := detectFormat(line)
+		if err != nil {
+			return false, err
+		}
 		p.configureFormat(f)
 		if hdr {
 			return true, p.parseHeader(line)
@@ -151,8 +175,7 @@ func (p *lineParser) initFromFirstLine(line []byte) (isHeader bool, err error) {
 	case FormatSkani, FormatSourmash:
 		return true, p.parseHeader(line)
 	case FormatBLAST, FormatMUMmer:
-		fields := splitTabs(line)
-		if isTabularHeader(fields) {
+		if isTabularHeader(splitTabs(nil, line)) {
 			return true, p.parseHeader(line)
 		}
 		return false, nil
@@ -162,84 +185,74 @@ func (p *lineParser) initFromFirstLine(line []byte) (isHeader bool, err error) {
 }
 
 func (p *lineParser) parseHeader(line []byte) error {
-	var cols []string
-	if p.delim == ',' {
-		var err error
-		cols, err = p.splitCSV(line)
-		if err != nil {
-			return err
-		}
-	} else {
-		raw := splitTabs(line)
-		cols = make([]string, len(raw))
-		for i, c := range raw {
-			cols[i] = string(c)
-		}
+	cols, err := p.splitFields(line)
+	if err != nil {
+		return err
 	}
-
 	p.hasHeader = true
 	p.roles = make([]colRole, len(cols))
-	var hasQuery, hasRef, hasMetric bool
+	var hasQuery, hasRef, hasMetric, hasANI bool
 	for i, c := range cols {
-		role := classifyHeaderCol(p.format, strings.ToLower(strings.TrimSpace(c)))
+		role := classifyHeaderCol(p.format, strings.ToLower(string(bytes.TrimSpace(c))))
 		p.roles[i] = role
 		switch role {
 		case colQuery, colQueryName:
 			hasQuery = true
 		case colRef, colRefName:
 			hasRef = true
-		case colANI, colANI2, colDistance:
+		case colANI:
+			hasANI, hasMetric = true, true
+		case colANI2, colANIAlt, colDistance:
 			hasMetric = true
 		}
 	}
+	for i, role := range p.roles {
+		if role == colANIAlt {
+			if hasANI {
+				p.roles[i] = colIgnore
+			} else {
+				p.roles[i] = colANI
+			}
+		}
+	}
 	if !hasQuery || !hasRef || !hasMetric {
-		return fmt.Errorf("invalid %s header: missing required query, reference, or ANI/distance column", p.format)
+		return fmt.Errorf("%w: %s header is missing a query, reference, or ANI/distance column", ErrInvalidHeader, p.format)
 	}
 	return nil
 }
 
+// headerRoles maps lower-cased header column names to their roles; any
+// other column is ignored.
+var headerRoles = map[string]colRole{
+	"query_file": colQuery, "query": colQuery, "query_id": colQuery, "genome1": colQuery, "query_filename": colQuery,
+	"ref_file": colRef, "reference": colRef, "ref": colRef, "subject": colRef, "genome2": colRef, "filename": colRef,
+	"query_name": colQueryName,
+	"ref_name":   colRefName, "name": colRefName,
+	"ani": colANI, "ani1->2": colANI, "anim": colANI, "anib": colANI, "identity": colANI,
+	"percentage_identity": colANI, "average_containment_ani": colANI,
+	"match_containment_ani": colANIAlt,
+	"ani2->1":               colANI2,
+	"align_fraction_query":  colAFQuery, "af1->2": colAFQuery, "query_coverage": colAFQuery, "qcov": colAFQuery,
+	"align_fraction_ref": colAFRef, "af2->1": colAFRef, "ref_coverage": colAFRef, "rcov": colAFRef, "af": colAFRef,
+	"aligned_fragments": colAlignedFr, "bidirectional_fragments": colAlignedFr, "fragments": colAlignedFr,
+	"total_fragments": colTotalFr, "total_query_fragments": colTotalFr,
+	"distance": colDistance, "mash_distance": colDistance,
+	"p_value": colPValue, "pvalue": colPValue,
+	"matching_hashes": colHashes, "hashes": colHashes,
+}
+
 func classifyHeaderCol(format Format, col string) colRole {
-	switch col {
-	case "query_file", "query", "query_id", "genome1", "query_filename":
-		return colQuery
-	case "ref_file", "reference", "ref", "subject", "genome2", "filename":
+	role := headerRoles[col]
+	if role == colRefName && format == FormatSourmash {
+		// sourmash's name column holds the matched (reference) signature.
 		return colRef
-	case "query_name":
-		return colQueryName
-	case "ref_name", "name":
-		if format == FormatSourmash {
-			return colRef
-		}
-		return colRefName
-	case "ani", "ani1->2", "anim", "anib", "identity", "percentage_identity", "match_containment_ani", "average_containment_ani":
-		return colANI
-	case "ani2->1":
-		return colANI2
-	case "align_fraction_query", "af1->2", "query_coverage", "qcov":
-		return colAFQuery
-	case "align_fraction_ref", "af2->1", "ref_coverage", "rcov", "af":
-		return colAFRef
-	case "aligned_fragments", "bidirectional_fragments", "fragments":
-		return colAlignedFrags
-	case "total_fragments", "total_query_fragments":
-		return colTotalFrags
-	case "distance", "mash_distance":
-		return colDistance
-	case "p_value", "pvalue":
-		return colPValue
-	case "matching_hashes", "hashes":
-		return colHashes
-	default:
-		return colIgnore
 	}
+	return role
 }
 
 func (p *lineParser) parseDataLine(line []byte) (T, error) {
 	if p.hasHeader {
-		if p.delim == ',' {
-			return p.parseCSVWithRoles(line)
-		}
-		return p.parseTabsWithRoles(line)
+		return p.parseWithRoles(line)
 	}
 	switch p.format {
 	case FormatFastANI:
@@ -251,368 +264,402 @@ func (p *lineParser) parseDataLine(line []byte) (T, error) {
 	case FormatSkani:
 		return p.parsePositionalSkani(line)
 	case FormatSourmash:
-		return T{}, errors.New("sourmash CSV requires a header line")
+		return T{}, fmt.Errorf("%w: %s", ErrHeaderRequired, p.format)
 	default:
-		return T{}, fmt.Errorf("unsupported format %q", p.format)
+		return T{}, fmt.Errorf("%w: %q", ErrUnknownFormat, p.format)
 	}
 }
 
-func (p *lineParser) parseCSVWithRoles(line []byte) (T, error) {
-	cols, err := p.splitCSV(line)
+// roleState holds the values that are combined once all of a row's columns
+// have been seen.
+type roleState struct {
+	ani1, ani2       float64
+	hasANI1, hasANI2 bool
+}
+
+func (p *lineParser) parseWithRoles(line []byte) (T, error) {
+	fields, err := p.splitFields(line)
 	if err != nil {
 		return T{}, err
 	}
-	if len(cols) < 3 {
-		return T{}, errTooFewFields
-	}
-	rec := T{Format: p.format}
-	var hasDistance bool
-	limit := min(len(cols), len(p.roles))
-	for i := range limit {
-		role := p.roles[i]
-		if role == colDistance && !isEmptyMetric(cols[i]) {
-			hasDistance = true
-		}
-		if err := p.applyRoleString(&rec, role, cols[i]); err != nil {
-			return T{}, err
-		}
-	}
-	return p.finalizeRoleRecord(rec, hasDistance)
-}
-
-func (p *lineParser) parseTabsWithRoles(line []byte) (T, error) {
-	fields := splitTabs(line)
 	if len(fields) < 3 {
-		return T{}, errTooFewFields
+		return T{}, ErrTooFewFields
 	}
 	rec := T{Format: p.format}
-	var hasDistance bool
-	limit := min(len(fields), len(p.roles))
-	for i := range limit {
-		role := p.roles[i]
-		if err := p.applyRoleBytes(&rec, role, fields[i], &hasDistance); err != nil {
+	var st roleState
+	for i := range min(len(fields), len(p.roles)) {
+		if err := p.applyRole(&rec, &st, p.roles[i], fields[i]); err != nil {
 			return T{}, err
 		}
 	}
-	return p.finalizeRoleRecord(rec, hasDistance)
+	return p.finalizeRoleRecord(rec, st)
 }
 
-func (p *lineParser) finalizeRoleRecord(rec T, hasDistance bool) (T, error) {
-	if rec.Query == "" && rec.QueryName != "" {
+func (p *lineParser) finalizeRoleRecord(rec T, st roleState) (T, error) {
+	if rec.Query == "" {
 		rec.Query = rec.QueryName
 	}
-	if rec.Reference == "" && rec.RefName != "" {
+	if rec.Reference == "" {
 		rec.Reference = rec.RefName
 	}
 	if rec.Query == "" || rec.Reference == "" {
-		return T{}, errEmptyField
+		return T{}, ErrEmptyField
 	}
-	if p.format == FormatSourmash && rec.ANI > 0 && rec.ANI <= 1.0 {
-		rec.ANI *= 100.0
+	switch {
+	case st.hasANI1 && st.hasANI2:
+		rec.ANI = (st.ani1 + st.ani2) / 2
+	case st.hasANI1:
+		rec.ANI = st.ani1
+	case st.hasANI2:
+		rec.ANI = st.ani2
 	}
-	if !hasDistance {
-		rec.Distance = max(0, 1.0-rec.ANI/100.0)
+	if st.hasANI1 || st.hasANI2 {
+		rec.ANI *= p.aniScale
+		rec.Metrics |= MetricANI
+	}
+	hasANI, hasDist := rec.Metrics.Has(MetricANI), rec.Metrics.Has(MetricDistance)
+	switch {
+	case hasANI && !hasDist:
+		rec.Distance = distanceFromANI(rec.ANI)
+		rec.Metrics |= MetricDistance
+	case hasDist && !hasANI:
+		rec.ANI = aniFromDistance(rec.Distance)
+		rec.Metrics |= MetricANI
 	}
 	return rec, nil
 }
 
-func (p *lineParser) applyRoleBytes(rec *T, role colRole, val []byte, hasDistance *bool) error {
-	trimmed := bytes.TrimSpace(val)
-	if len(trimmed) == 0 {
+func distanceFromANI(ani float64) float64 { return max(0, 1-ani/100) }
+
+func aniFromDistance(d float64) float64 { return max(0, (1-d)*100) }
+
+func (p *lineParser) applyRole(rec *T, st *roleState, role colRole, val []byte) error {
+	val = bytes.TrimSpace(val)
+	if len(val) == 0 || role == colIgnore {
 		return nil
 	}
+	if p.applyNameRole(rec, role, val) || isMissingMetric(val) {
+		return nil
+	}
+	return applyMetricRole(rec, st, role, val)
+}
+
+// applyNameRole sets a name column, returning false if role is not a name.
+func (p *lineParser) applyNameRole(rec *T, role colRole, val []byte) bool {
 	switch role {
-	case colIgnore:
-		return nil
 	case colQuery:
-		rec.Query = p.intern.Get(trimmed)
+		rec.Query = p.intern.Get(val)
 	case colRef:
-		rec.Reference = p.intern.Get(trimmed)
+		rec.Reference = p.intern.Get(val)
 	case colQueryName:
-		rec.QueryName = string(trimmed)
+		rec.QueryName = p.intern.Get(val)
 	case colRefName:
-		rec.RefName = string(trimmed)
+		rec.RefName = p.intern.Get(val)
 	default:
-		s := string(trimmed)
-		if isEmptyMetric(s) {
-			return nil
-		}
-		if role == colDistance {
-			*hasDistance = true
-		}
-		return applyMetricRole(rec, role, s)
+		return false
 	}
-	return nil
+	return true
 }
 
-func (p *lineParser) applyRoleString(rec *T, role colRole, val string) error {
-	s := strings.TrimSpace(val)
-	if s == "" {
-		return nil
-	}
-	switch role {
-	case colIgnore:
-		return nil
-	case colQuery:
-		rec.Query = p.intern.Get([]byte(s))
-	case colRef:
-		rec.Reference = p.intern.Get([]byte(s))
-	case colQueryName:
-		rec.QueryName = s
-	case colRefName:
-		rec.RefName = s
-	default:
-		if isEmptyMetric(s) {
-			return nil
-		}
-		return applyMetricRole(rec, role, s)
-	}
-	return nil
-}
-
-func isEmptyMetric(s string) bool {
-	s = strings.TrimSpace(s)
-	return s == "" || s == "NA" || s == "nan" || s == "NaN"
-}
-
-func applyMetricRole(rec *T, role colRole, s string) error {
+func applyMetricRole(rec *T, st *roleState, role colRole, val []byte) error {
 	switch role {
 	case colANI:
-		return parseFloatInto(s, &rec.ANI)
+		st.hasANI1 = true
+		return parseFloatInto(val, &st.ani1)
 	case colANI2:
-		var v float64
-		if err := parseFloatInto(s, &v); err != nil {
-			return err
-		}
-		if rec.ANI > 0 {
-			rec.ANI = (rec.ANI + v) / 2.0
-		} else {
-			rec.ANI = v
-		}
+		st.hasANI2 = true
+		return parseFloatInto(val, &st.ani2)
 	case colAFQuery:
-		return parseFloatInto(s, &rec.AlignFractionQuery)
+		rec.Metrics |= MetricAlignFractionQuery
+		return parseFloatInto(val, &rec.AlignFractionQuery)
 	case colAFRef:
-		return parseFloatInto(s, &rec.AlignFractionRef)
-	case colAlignedFrags:
-		return parseIntInto(s, &rec.AlignedFragments)
-	case colTotalFrags:
-		return parseIntInto(s, &rec.TotalFragments)
+		rec.Metrics |= MetricAlignFractionRef
+		return parseFloatInto(val, &rec.AlignFractionRef)
+	case colAlignedFr:
+		rec.Metrics |= MetricFragments
+		return parseIntInto(val, &rec.AlignedFragments)
+	case colTotalFr:
+		rec.Metrics |= MetricFragments
+		return parseIntInto(val, &rec.TotalFragments)
 	case colDistance:
-		return parseFloatInto(s, &rec.Distance)
+		rec.Metrics |= MetricDistance
+		return parseFloatInto(val, &rec.Distance)
 	case colPValue:
-		return parseFloatInto(s, &rec.PValue)
+		rec.Metrics |= MetricPValue
+		return parseFloatInto(val, &rec.PValue)
 	case colHashes:
-		m, tot, err := parseHashRatio([]byte(s))
-		if err != nil {
-			return err
-		}
-		rec.MatchingHashes = m
-		rec.TotalHashes = tot
+		rec.Metrics |= MetricHashes
+		var err error
+		rec.MatchingHashes, rec.TotalHashes, err = parseHashRatio(val)
+		return err
+	}
+	return nil
+}
+
+// isMissingMetric reports whether a metric value denotes a missing value.
+func isMissingMetric(b []byte) bool {
+	switch string(b) {
+	case "NA", "N/A", "nan", "NaN", "-":
+		return true
+	}
+	return false
+}
+
+func (p *lineParser) requireNames(fields [][]byte, n int) error {
+	if len(fields) < n {
+		return ErrTooFewFields
+	}
+	if len(fields[0]) == 0 || len(fields[1]) == 0 {
+		return ErrEmptyField
 	}
 	return nil
 }
 
 func (p *lineParser) parseFastANI(line []byte) (T, error) {
-	fields := splitTabs(line)
-	if len(fields) < 5 {
-		return T{}, errTooFewFields
+	fields := p.splitTabs(line)
+	if err := p.requireNames(fields, 5); err != nil {
+		return T{}, err
 	}
-	if len(fields[0]) == 0 || len(fields[1]) == 0 {
-		return T{}, errEmptyField
+	rec := T{
+		Format:    FormatFastANI,
+		Query:     p.intern.Get(fields[0]),
+		Reference: p.intern.Get(fields[1]),
+		Metrics:   MetricANI | MetricDistance | MetricFragments,
 	}
-	aniVal, err := strconv.ParseFloat(string(fields[2]), 64)
-	if err != nil {
-		return T{}, fmt.Errorf("invalid ANI %q: %w", fields[2], err)
+	if err := parseFloatInto(fields[2], &rec.ANI); err != nil {
+		return T{}, err
 	}
-	aligned, err := strconv.ParseInt(string(fields[3]), 10, 64)
-	if err != nil {
-		return T{}, fmt.Errorf("invalid aligned fragments %q: %w", fields[3], err)
+	if err := parseIntInto(fields[3], &rec.AlignedFragments); err != nil {
+		return T{}, err
 	}
-	total, err := strconv.ParseInt(string(fields[4]), 10, 64)
-	if err != nil {
-		return T{}, fmt.Errorf("invalid total fragments %q: %w", fields[4], err)
+	if err := parseIntInto(fields[4], &rec.TotalFragments); err != nil {
+		return T{}, err
 	}
-	var af float64
-	if total > 0 {
-		af = float64(aligned) / float64(total) * 100.0
+	if rec.TotalFragments > 0 {
+		rec.AlignFractionQuery = float64(rec.AlignedFragments) / float64(rec.TotalFragments) * 100
+		rec.Metrics |= MetricAlignFractionQuery
 	}
-	return T{
-		Format:             FormatFastANI,
-		Query:              p.intern.Get(fields[0]),
-		Reference:          p.intern.Get(fields[1]),
-		ANI:                aniVal,
-		AlignFractionQuery: af,
-		AlignedFragments:   aligned,
-		TotalFragments:     total,
-		Distance:           max(0, 1.0-aniVal/100.0),
-	}, nil
+	rec.Distance = distanceFromANI(rec.ANI)
+	return rec, nil
 }
 
 func (p *lineParser) parseMash(line []byte) (T, error) {
-	fields := splitTabs(line)
-	if len(fields) < 5 {
-		return T{}, errTooFewFields
+	fields := p.splitTabs(line)
+	if err := p.requireNames(fields, 5); err != nil {
+		return T{}, err
 	}
-	if len(fields[0]) == 0 || len(fields[1]) == 0 {
-		return T{}, errEmptyField
+	rec := T{
+		Format:    FormatMash,
+		Reference: p.intern.Get(fields[0]),
+		Query:     p.intern.Get(fields[1]),
+		Metrics:   MetricANI | MetricDistance | MetricPValue | MetricHashes,
 	}
-	dist, err := strconv.ParseFloat(string(fields[2]), 64)
-	if err != nil {
-		return T{}, fmt.Errorf("invalid mash distance %q: %w", fields[2], err)
+	if err := parseFloatInto(fields[2], &rec.Distance); err != nil {
+		return T{}, err
 	}
-	pval, err := strconv.ParseFloat(string(fields[3]), 64)
-	if err != nil {
-		return T{}, fmt.Errorf("invalid mash p-value %q: %w", fields[3], err)
+	if err := parseFloatInto(fields[3], &rec.PValue); err != nil {
+		return T{}, err
 	}
-	matched, total, err := parseHashRatio(fields[4])
+	var err error
+	if rec.MatchingHashes, rec.TotalHashes, err = parseHashRatio(fields[4]); err != nil {
+		return T{}, err
+	}
+	rec.ANI = aniFromDistance(rec.Distance)
+	return rec, nil
+}
+
+// parseOptionalFloat parses an optional metric column, returning false if
+// the column is absent or holds a missing value such as NA.
+func parseOptionalFloat(fields [][]byte, i int, dst *float64) (bool, error) {
+	if i >= len(fields) {
+		return false, nil
+	}
+	f := bytes.TrimSpace(fields[i])
+	if len(f) == 0 || isMissingMetric(f) {
+		return false, nil
+	}
+	return true, parseFloatInto(f, dst)
+}
+
+// parsePositionalCommon parses the name and ANI columns shared by the
+// positional BLAST/MUMmer and skani layouts; refFirst selects skani's
+// reference-first column order.
+func (p *lineParser) parsePositionalCommon(fields [][]byte, minFields int, refFirst bool) (T, error) {
+	if err := p.requireNames(fields, minFields); err != nil {
+		return T{}, err
+	}
+	rec := T{Format: p.format}
+	a, b := p.intern.Get(fields[0]), p.intern.Get(fields[1])
+	rec.Query, rec.Reference = a, b
+	if refFirst {
+		rec.Query, rec.Reference = b, a
+	}
+	ok, err := parseOptionalFloat(fields, 2, &rec.ANI)
 	if err != nil {
 		return T{}, err
 	}
-	return T{
-		Format:         FormatMash,
-		Reference:      p.intern.Get(fields[0]),
-		Query:          p.intern.Get(fields[1]),
-		ANI:            max(0, (1.0-dist)*100.0),
-		Distance:       dist,
-		PValue:         pval,
-		MatchingHashes: matched,
-		TotalHashes:    total,
-	}, nil
+	if ok {
+		rec.Distance = distanceFromANI(rec.ANI)
+		rec.Metrics |= MetricANI | MetricDistance
+	}
+	return rec, nil
 }
 
 func (p *lineParser) parsePositionalBLAST(line []byte) (T, error) {
-	fields := splitTabs(line)
-	if len(fields) < 3 {
-		return T{}, errTooFewFields
-	}
-	if len(fields[0]) == 0 || len(fields[1]) == 0 {
-		return T{}, errEmptyField
-	}
-	aniVal, err := strconv.ParseFloat(string(fields[2]), 64)
+	fields := p.splitTabs(line)
+	rec, err := p.parsePositionalCommon(fields, 3, false)
 	if err != nil {
-		return T{}, fmt.Errorf("invalid ANI %q: %w", fields[2], err)
+		return T{}, err
 	}
-	rec := T{
-		Format:    p.format,
-		Query:     p.intern.Get(fields[0]),
-		Reference: p.intern.Get(fields[1]),
-		ANI:       aniVal,
-		Distance:  max(0, 1.0-aniVal/100.0),
+	if err := setOptionalMetric(&rec, fields, 3, &rec.AlignFractionQuery, MetricAlignFractionQuery); err != nil {
+		return T{}, err
 	}
-	if len(fields) >= 4 {
-		if err := parseFloatInto(string(fields[3]), &rec.AlignFractionQuery); err != nil {
-			return T{}, err
-		}
-	}
-	if len(fields) >= 5 {
-		if err := parseFloatInto(string(fields[4]), &rec.AlignFractionRef); err != nil {
-			return T{}, err
-		}
+	if err := setOptionalMetric(&rec, fields, 4, &rec.AlignFractionRef, MetricAlignFractionRef); err != nil {
+		return T{}, err
 	}
 	return rec, nil
 }
 
 func (p *lineParser) parsePositionalSkani(line []byte) (T, error) {
-	fields := splitTabs(line)
-	if len(fields) < 5 {
-		return T{}, errTooFewFields
-	}
-	if len(fields[0]) == 0 || len(fields[1]) == 0 {
-		return T{}, errEmptyField
-	}
-	aniVal, err := strconv.ParseFloat(string(fields[2]), 64)
+	fields := p.splitTabs(line)
+	rec, err := p.parsePositionalCommon(fields, 5, true)
 	if err != nil {
-		return T{}, fmt.Errorf("invalid ANI %q: %w", fields[2], err)
-	}
-	rec := T{
-		Format:    FormatSkani,
-		Reference: p.intern.Get(fields[0]),
-		Query:     p.intern.Get(fields[1]),
-		ANI:       aniVal,
-		Distance:  max(0, 1.0-aniVal/100.0),
-	}
-	if err := parseFloatInto(string(fields[3]), &rec.AlignFractionRef); err != nil {
 		return T{}, err
 	}
-	if err := parseFloatInto(string(fields[4]), &rec.AlignFractionQuery); err != nil {
+	if err := setOptionalMetric(&rec, fields, 3, &rec.AlignFractionRef, MetricAlignFractionRef); err != nil {
+		return T{}, err
+	}
+	if err := setOptionalMetric(&rec, fields, 4, &rec.AlignFractionQuery, MetricAlignFractionQuery); err != nil {
 		return T{}, err
 	}
 	if len(fields) >= 6 {
-		rec.RefName = string(fields[5])
+		rec.RefName = p.intern.Get(fields[5])
 	}
 	if len(fields) >= 7 {
-		rec.QueryName = string(fields[6])
+		rec.QueryName = p.intern.Get(fields[6])
 	}
 	return rec, nil
 }
 
-func (p *lineParser) splitCSV(line []byte) ([]string, error) {
-	p.csvScratch.Reset(string(line))
-	if p.csvReader == nil {
-		p.csvReader = csv.NewReader(&p.csvScratch)
-		p.csvReader.FieldsPerRecord = -1
-		p.csvReader.ReuseRecord = true
-	} else {
-		// Re-bind to the reset reader without allocating a new csv.Reader.
-		*p.csvReader = csv.Reader{
-			Comma:           ',',
-			FieldsPerRecord: -1,
-			ReuseRecord:     true,
-		}
-		p.csvReader = csv.NewReader(&p.csvScratch)
-		p.csvReader.FieldsPerRecord = -1
-		p.csvReader.ReuseRecord = true
+func setOptionalMetric(rec *T, fields [][]byte, i int, dst *float64, m Metrics) error {
+	ok, err := parseOptionalFloat(fields, i, dst)
+	if ok {
+		rec.Metrics |= m
 	}
-	rec, err := p.csvReader.Read()
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
-	}
-	return rec, nil
+	return err
 }
 
-func splitTabs(b []byte) [][]byte {
-	n := bytes.Count(b, []byte{'\t'}) + 1
-	out := make([][]byte, 0, n)
+// splitFields splits line using the parser's delimiter into p.fields, which
+// is reused by subsequent calls.
+func (p *lineParser) splitFields(line []byte) ([][]byte, error) {
+	if p.delim == ',' {
+		var err error
+		p.fields, p.scratch, err = splitCSV(p.fields, p.scratch, line)
+		return p.fields, err
+	}
+	return p.splitTabs(line), nil
+}
+
+func (p *lineParser) splitTabs(line []byte) [][]byte {
+	p.fields = splitTabs(p.fields, line)
+	return p.fields
+}
+
+// splitTabs splits b on tabs, appending the fields to dst[:0].
+func splitTabs(dst [][]byte, b []byte) [][]byte {
+	dst = dst[:0]
 	for {
 		i := bytes.IndexByte(b, '\t')
 		if i < 0 {
-			out = append(out, b)
-			return out
+			return append(dst, b)
 		}
-		out = append(out, b[:i])
+		dst = append(dst, b[:i])
 		b = b[i+1:]
+	}
+}
+
+// csvQuotesBalanced reports whether b ends outside of a quoted CSV field,
+// i.e. whether a record that spans multiple lines is complete.
+func csvQuotesBalanced(b []byte) bool {
+	return bytes.Count(b, []byte{'"'})%2 == 0
+}
+
+// splitCSV splits a single RFC 4180 CSV record (which may contain newlines
+// inside quoted fields) into dst[:0]. Unquoted fields alias b; quoted fields
+// are unescaped into scratch, which is grown once to len(b) so that the
+// returned fields remain valid until the next call.
+func splitCSV(dst [][]byte, scratch, b []byte) ([][]byte, []byte, error) {
+	dst = dst[:0]
+	if cap(scratch) < len(b) {
+		scratch = make([]byte, 0, len(b))
+	}
+	scratch = scratch[:0]
+	for {
+		if len(b) == 0 || b[0] != '"' {
+			i := bytes.IndexByte(b, ',')
+			if i < 0 {
+				return append(dst, b), scratch, nil
+			}
+			dst = append(dst, b[:i])
+			b = b[i+1:]
+			continue
+		}
+		start := len(scratch)
+		i := 1
+		for {
+			j := bytes.IndexByte(b[i:], '"')
+			if j < 0 {
+				return dst, scratch, fmt.Errorf("%w: unterminated quoted field", ErrInvalidCSV)
+			}
+			scratch = append(scratch, b[i:i+j]...)
+			i += j + 1
+			if i < len(b) && b[i] == '"' {
+				scratch = append(scratch, '"')
+				i++
+				continue
+			}
+			break
+		}
+		dst = append(dst, scratch[start:len(scratch):len(scratch)])
+		switch {
+		case i == len(b):
+			return dst, scratch, nil
+		case b[i] == ',':
+			b = b[i+1:]
+		default:
+			return dst, scratch, fmt.Errorf("%w: unexpected %q after quoted field", ErrInvalidCSV, b[i])
+		}
 	}
 }
 
 func parseHashRatio(b []byte) (int64, int64, error) {
 	i := bytes.IndexByte(b, '/')
 	if i <= 0 || i >= len(b)-1 {
-		return 0, 0, fmt.Errorf("invalid hash ratio %q", b)
+		return 0, 0, fmt.Errorf("%w: hash ratio %q", ErrInvalidNumber, b)
 	}
-	m, err := strconv.ParseInt(string(b[:i]), 10, 64)
-	if err != nil {
-		return 0, 0, fmt.Errorf("invalid matching hashes %q: %w", b[:i], err)
+	var m, tot int64
+	if err := parseIntInto(b[:i], &m); err != nil {
+		return 0, 0, err
 	}
-	tot, err := strconv.ParseInt(string(b[i+1:]), 10, 64)
-	if err != nil {
-		return 0, 0, fmt.Errorf("invalid total hashes %q: %w", b[i+1:], err)
+	if err := parseIntInto(b[i+1:], &tot); err != nil {
+		return 0, 0, err
 	}
 	return m, tot, nil
 }
 
-func parseFloatInto(s string, dst *float64) error {
-	v, err := strconv.ParseFloat(s, 64)
+func parseFloatInto(b []byte, dst *float64) error {
+	v, err := strconv.ParseFloat(string(b), 64)
 	if err != nil {
-		return fmt.Errorf("invalid float %q: %w", s, err)
+		return fmt.Errorf("%w: %q is not a float", ErrInvalidNumber, b)
 	}
 	*dst = v
 	return nil
 }
 
-func parseIntInto(s string, dst *int64) error {
-	v, err := strconv.ParseInt(s, 10, 64)
+func parseIntInto(b []byte, dst *int64) error {
+	v, err := strconv.ParseInt(string(b), 10, 64)
 	if err != nil {
-		return fmt.Errorf("invalid integer %q: %w", s, err)
+		return fmt.Errorf("%w: %q is not an integer", ErrInvalidNumber, b)
 	}
 	*dst = v
 	return nil

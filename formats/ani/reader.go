@@ -32,6 +32,7 @@ type options struct {
 	batchSize      int
 	bufferSize     int
 	internCapacity int
+	rawRecords     bool
 	streamOpts     []stream.Option
 }
 
@@ -114,28 +115,53 @@ func WithInternCapacity(n int) Option {
 	}
 }
 
+// WithRawRecords controls whether each record's unparsed input is stored in
+// T.Raw. It is off by default since it costs an allocation per record.
+func WithRawRecords(raw bool) Option {
+	return func(o *options) {
+		o.rawRecords = raw
+	}
+}
+
 // Reader reads and parses ANI records from an io.Reader in batches suitable
-// for [cloudeng.io/algo/container/stream]. A Reader is not safe for concurrent
-// use.
+// for [cloudeng.io/algo/container/stream]. Empty lines and lines starting
+// with '#' are skipped. A Reader is not safe for concurrent use.
 type Reader struct {
-	br          *bufio.Reader
-	lineBuf     []byte
-	parser      *lineParser
-	initialized bool
-	lineNum     int
-	eof         bool
+	br         *bufio.Reader
+	opts       options
+	lineBuf    []byte
+	recBuf     []byte
+	header     []byte
+	parser     *lineParser
+	configured bool // the first non-comment line has been seen
+	seenRecord bool // a data record has been parsed
+	lineNum    int
+	eof        bool
 }
 
 // NewReader returns a new Reader that reads ANI records from r.
 func NewReader(r io.Reader, opts ...Option) *Reader {
-	return newReader(r, resolveOptions(opts))
-}
-
-func newReader(r io.Reader, o options) *Reader {
+	o := resolveOptions(opts)
 	return &Reader{
 		br:     bufio.NewReaderSize(r, o.bufferSize),
+		opts:   o,
 		parser: newLineParser(o.format, textstream.NewInterner(o.internCapacity)),
 	}
+}
+
+// Header returns the lines that preceded the first record: any '#' comment
+// lines and the format's header line, each terminated by a newline. It is
+// complete once PopN has returned the first record or reported the end of
+// the input, and is not modified thereafter. Comment lines that follow the
+// first record are not included.
+func (r *Reader) Header() []byte {
+	return r.header
+}
+
+// Format returns the input format, which for FormatAuto is the detected
+// format once the first non-comment line has been read.
+func (r *Reader) Format() Format {
+	return r.parser.format
 }
 
 // PopN implements [stream.PopN] by parsing up to len(items) ANI records from
@@ -152,37 +178,14 @@ func (r *Reader) PopN(ctx context.Context, items []T) (int, bool, error) {
 	}
 	n := 0
 	for n < len(items) {
-		line, eof, err := textstream.ReadLine(r.br, &r.lineBuf, &r.lineNum)
-		if err != nil {
-			return n, true, err
-		}
-		if len(line) == 0 {
-			if eof {
-				r.eof = true
-				return n, true, nil
-			}
-			continue
-		}
-		if !r.initialized {
-			r.initialized = true
-			isHeader, err := r.parser.initFromFirstLine(line)
-			if err != nil {
-				return n, true, fmt.Errorf("ani: line %d: %w", r.lineNum, err)
-			}
-			if isHeader {
-				if eof {
-					r.eof = true
-					return n, true, nil
-				}
-				continue
-			}
-		}
-		rec, err := r.parser.parseDataLine(line)
+		rec, ok, eof, err := r.next()
 		if err != nil {
 			return n, true, fmt.Errorf("ani: line %d: %w", r.lineNum, err)
 		}
-		items[n] = rec
-		n++
+		if ok {
+			items[n] = rec
+			n++
+		}
 		if eof {
 			r.eof = true
 			return n, true, nil
@@ -191,22 +194,99 @@ func (r *Reader) PopN(ctx context.Context, items []T) (int, bool, error) {
 	return n, false, nil
 }
 
+// next reads and parses the next line, returning ok == false for comment,
+// empty and header lines.
+func (r *Reader) next() (rec T, ok, eof bool, err error) {
+	line, eof, err := textstream.ReadLine(r.br, &r.lineBuf, &r.lineNum)
+	if err != nil {
+		return T{}, false, true, err
+	}
+	if r.parser.delim == ',' && !csvQuotesBalanced(line) {
+		if line, eof, err = r.readCSVContinuation(line, eof); err != nil {
+			return T{}, false, true, err
+		}
+	}
+	if len(line) == 0 || line[0] == '#' {
+		r.appendHeader(line)
+		return T{}, false, eof, nil
+	}
+	if !r.configured {
+		r.configured = true
+		isHeader, err := r.parser.initFromFirstLine(line)
+		if err != nil {
+			return T{}, false, true, err
+		}
+		if isHeader {
+			r.appendHeader(line)
+			return T{}, false, eof, nil
+		}
+	}
+	rec, err = r.parser.parseDataLine(line)
+	if err != nil {
+		return T{}, false, true, err
+	}
+	if r.opts.rawRecords {
+		rec.Raw = string(line)
+	}
+	r.seenRecord = true
+	return rec, true, eof, nil
+}
+
+func (r *Reader) appendHeader(line []byte) {
+	if r.seenRecord || len(line) == 0 {
+		return
+	}
+	r.header = append(r.header, line...)
+	r.header = append(r.header, '\n')
+}
+
+// readCSVContinuation appends subsequent lines to first until its quotes are
+// balanced, for CSV records whose quoted fields contain newlines.
+func (r *Reader) readCSVContinuation(first []byte, eof bool) ([]byte, bool, error) {
+	r.recBuf = append(r.recBuf[:0], first...)
+	for !csvQuotesBalanced(r.recBuf) {
+		if eof {
+			return nil, true, fmt.Errorf("%w: unterminated quoted field", ErrInvalidCSV)
+		}
+		var line []byte
+		var err error
+		if line, eof, err = textstream.ReadLine(r.br, &r.lineBuf, &r.lineNum); err != nil {
+			return nil, true, err
+		}
+		r.recBuf = append(r.recBuf, '\n')
+		r.recBuf = append(r.recBuf, line...)
+	}
+	return r.recBuf, eof, nil
+}
+
 func streamOptions(o options) []stream.Option {
 	streamOpts := make([]stream.Option, 0, 1+len(o.streamOpts))
 	streamOpts = append(streamOpts, stream.WithBatchSize(o.batchSize))
 	return append(streamOpts, o.streamOpts...)
 }
 
+// Scanner returns a [stream.Scanner] that streams the records read by r,
+// configured with the batch size and stream options r was created with.
+// Callers must call Close on the returned Scanner when done.
+func (r *Reader) Scanner() *stream.Scanner[T] {
+	return stream.NewScanner(r.PopN, streamOptions(r.opts)...)
+}
+
+// Iter returns a single-use iterator over the records read by r; see [Iter].
+func (r *Reader) Iter(ctx context.Context) iter.Seq2[T, error] {
+	return stream.Iter(ctx, r.PopN, streamOptions(r.opts)...)
+}
+
 // NewScanner returns a [stream.Scanner] that streams parsed ANI records from r.
 // Callers must call Close on the returned Scanner when done.
 func NewScanner(r io.Reader, opts ...Option) *stream.Scanner[T] {
-	o := resolveOptions(opts)
-	return stream.NewScanner(newReader(r, o).PopN, streamOptions(o)...)
+	return NewReader(r, opts...).Scanner()
 }
 
 // Iter returns an iterator over the ANI records read from r. If an error
-// occurs, it is yielded with a zero T as the final element.
+// occurs, it is yielded with a zero T as the final element. The iterator is
+// single-use: since it consumes r, ranging over it a second time continues
+// from wherever the previous range stopped rather than restarting.
 func Iter(ctx context.Context, r io.Reader, opts ...Option) iter.Seq2[T, error] {
-	o := resolveOptions(opts)
-	return stream.Iter(ctx, newReader(r, o).PopN, streamOptions(o)...)
+	return NewReader(r, opts...).Iter(ctx)
 }

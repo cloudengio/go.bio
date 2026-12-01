@@ -5,38 +5,35 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 
-	"cloudeng.io/algo/container/stream"
 	"cloudeng.io/bio/cmd/internal/cliutil"
 	"cloudeng.io/bio/formats/ani"
-	"cloudeng.io/cmdutil/boolexpr"
 	"cloudeng.io/cmdutil/flags"
 )
+
+// normalizedHeader is the header written by 'ani filter --normalize'; it is
+// recognized as a BLAST-style table when read back.
+const normalizedHeader = "Query\tReference\tANI\tAlign_fraction_query\tAlign_fraction_ref\n"
 
 type inputFormat string
 
 func (inputFormat) EnumValues() map[string]inputFormat {
-	return map[string]inputFormat{
-		"auto":     inputFormat(ani.FormatAuto),
-		"fastani":  inputFormat(ani.FormatFastANI),
-		"skani":    inputFormat(ani.FormatSkani),
-		"blast":    inputFormat(ani.FormatBLAST),
-		"mummer":   inputFormat(ani.FormatMUMmer),
-		"mash":     inputFormat(ani.FormatMash),
-		"sourmash": inputFormat(ani.FormatSourmash),
+	m := map[string]inputFormat{}
+	for _, f := range ani.Formats() {
+		m[string(f)] = inputFormat(f)
 	}
+	return m
 }
 
 type filterFlags struct {
-	Expr   string                  `subcmd:"expr,,boolean filter expression (see 'ani operands')"`
-	Format flags.Enum[inputFormat] `subcmd:"format,auto,'input format: auto, fastani, skani, blast, mummer, mash, or sourmash'"`
-	Output string                  `subcmd:"output,,output file path (defaults to stdout)"`
-	Count  bool                    `subcmd:"count,false,print only the count of matching records"`
+	Expr        string                  `subcmd:"expr,,boolean filter expression (see 'ani operands')"`
+	InputFormat flags.Enum[inputFormat] `subcmd:"input-format,auto,'input format: auto or one of the formats accepted by the format= operand (see ani operands); auto rejects a headerless 5-column table whose last two columns are integers no greater than 100 as ambiguous between fastANI and BLAST/MUMmer'"`
+	Output      string                  `subcmd:"output,,output file path (defaults to stdout)"`
+	Count       bool                    `subcmd:"count,false,print only the count of matching records"`
+	Normalize   bool                    `subcmd:"normalize,false,'write the normalized columns Query, Reference, ANI, Align_fraction_query and Align_fraction_ref rather than the input header, comment and record lines unchanged'"`
 }
 
 type filterCommand struct {
@@ -53,62 +50,34 @@ func (c *filterCommand) run(ctx context.Context, values any, args []string) erro
 	if expr.IsEmpty() {
 		return errors.New("--expr is required")
 	}
-
 	return cliutil.WithIO(c.in, c.out, args, fv.Output, func(in io.Reader, out io.Writer) error {
-		sc := ani.NewScanner(in, ani.WithFormat(ani.Format(fv.Format.Value)))
+		rd := ani.NewReader(in,
+			ani.WithFormat(ani.Format(fv.InputFormat.Value)),
+			ani.WithRawRecords(!fv.Normalize && !fv.Count))
+		f := cliutil.Filter[ani.T]{
+			Expr:      expr,
+			CountOnly: fv.Count,
+			// By default the input's header and comment lines and the
+			// matching records are written unchanged, so that the output
+			// is in the same format as the input.
+			Header: rd.Header,
+			AppendRecord: func(b []byte, rec *ani.T) []byte {
+				return append(b, rec.Raw...)
+			},
+		}
+		if fv.Normalize {
+			f.Header = func() []byte { return []byte(normalizedHeader) }
+			f.AppendRecord = func(b []byte, rec *ani.T) []byte {
+				b, _ = rec.AppendText(b)
+				return b
+			}
+		}
+		sc := rd.Scanner()
 		defer func() { _ = sc.Close() }()
-		matched, err := writeFiltered(ctx, sc, out, expr, fv.Count)
-		if err := sc.Err(); err != nil {
-			return err
-		}
-		if err != nil {
-			return err
-		}
-		if fv.Count {
-			_, err = fmt.Fprintf(out, "%d\n", matched)
-		}
-		return err
+		return f.Run(ctx, sc, out)
 	})
 }
 
-func writeFiltered(ctx context.Context, sc *stream.Scanner[ani.T], out io.Writer, expr boolexpr.T, countOnly bool) (int64, error) {
-	var bw *bufio.Writer
-	var buf []byte
-	if !countOnly {
-		bw = bufio.NewWriterSize(out, 64*1024)
-		buf = make([]byte, 0, 256)
-	}
-
-	var matched int64
-	// rec is declared outside the loop so that passing &rec to Eval
-	// allocates once rather than once per record.
-	var rec ani.T
-	for sc.Scan(ctx) {
-		rec = sc.Data()
-		if !expr.Eval(&rec) {
-			continue
-		}
-		matched++
-		if countOnly {
-			continue
-		}
-		buf, _ = rec.AppendText(buf[:0])
-		buf = append(buf, '\n')
-		if _, err := bw.Write(buf); err != nil {
-			return matched, err
-		}
-	}
-	if bw != nil {
-		return matched, bw.Flush()
-	}
-	return matched, nil
-}
-
 func (c *filterCommand) listOperands(_ context.Context, _ any, _ []string) error {
-	for _, op := range ani.NewFilterParser().ListOperands() {
-		if _, err := fmt.Fprintln(c.out, op.Document()); err != nil {
-			return err
-		}
-	}
-	return nil
+	return cliutil.ListOperands(c.out, ani.NewFilterParser())
 }

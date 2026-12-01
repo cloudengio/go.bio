@@ -5,16 +5,12 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 
-	"cloudeng.io/algo/container/stream"
 	"cloudeng.io/bio/cmd/internal/cliutil"
 	"cloudeng.io/bio/formats/paf"
-	"cloudeng.io/cmdutil/boolexpr"
 )
 
 type filterFlags struct {
@@ -50,61 +46,21 @@ func (c *filterCommand) run(ctx context.Context, values any, args []string) erro
 		pafOpts = append(pafOpts, paf.WithSkipTags(true))
 	}
 
+	f := cliutil.Filter[paf.T]{
+		Expr:      expr,
+		CountOnly: fv.Count,
+		AppendRecord: func(b []byte, rec *paf.T) []byte {
+			b, _ = rec.AppendText(b)
+			return b
+		},
+	}
 	return cliutil.WithIO(c.in, c.out, args, fv.Output, func(in io.Reader, out io.Writer) error {
 		sc := paf.NewScanner(in, pafOpts...)
 		defer func() { _ = sc.Close() }()
-		matched, err := writeFiltered(ctx, sc, out, expr, fv.Count)
-		if err := sc.Err(); err != nil {
-			return err
-		}
-		if err != nil {
-			return err
-		}
-		if fv.Count {
-			_, err = fmt.Fprintf(out, "%d\n", matched)
-		}
-		return err
+		return f.Run(ctx, sc, out)
 	})
 }
 
-func writeFiltered(ctx context.Context, sc *stream.Scanner[paf.T], out io.Writer, expr boolexpr.T, countOnly bool) (int64, error) {
-	var bw *bufio.Writer
-	var buf []byte
-	if !countOnly {
-		bw = bufio.NewWriterSize(out, 64*1024)
-		buf = make([]byte, 0, 512)
-	}
-
-	var matched int64
-	// rec is declared outside the loop so that passing &rec to Eval
-	// allocates once rather than once per record.
-	var rec paf.T
-	for sc.Scan(ctx) {
-		rec = sc.Data()
-		if !expr.Eval(&rec) {
-			continue
-		}
-		matched++
-		if countOnly {
-			continue
-		}
-		buf, _ = rec.AppendText(buf[:0])
-		buf = append(buf, '\n')
-		if _, err := bw.Write(buf); err != nil {
-			return matched, err
-		}
-	}
-	if bw != nil {
-		return matched, bw.Flush()
-	}
-	return matched, nil
-}
-
 func (c *filterCommand) listOperands(_ context.Context, _ any, _ []string) error {
-	for _, op := range paf.NewFilterParser().ListOperands() {
-		if _, err := fmt.Fprintln(c.out, op.Document()); err != nil {
-			return err
-		}
-	}
-	return nil
+	return cliutil.ListOperands(c.out, paf.NewFilterParser())
 }
