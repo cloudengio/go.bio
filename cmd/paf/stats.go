@@ -6,34 +6,20 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 
+	"cloudeng.io/bio/cmd/internal/cliutil"
 	"cloudeng.io/bio/formats/paf"
 	"cloudeng.io/cmdutil/flags"
 	"cloudeng.io/cmdutil/subcmd"
 )
 
-type outputFormat string
-
-const (
-	formatText outputFormat = "text"
-	formatJSON outputFormat = "json"
-)
-
-func (outputFormat) EnumValues() map[string]outputFormat {
-	return map[string]outputFormat{
-		"text": formatText,
-		"json": formatJSON,
-	}
-}
-
 type statsFlags struct {
-	Expr   string                   `subcmd:"expr,,optional boolean filter expression applied before computing statistics"`
-	MapQ   int                      `subcmd:"mapq,0,report counts of records with mapping quality >= threshold and < threshold"`
-	Format flags.Enum[outputFormat] `subcmd:"format,text,output format: text or json"`
-	Output string                   `subcmd:"output,,output file path (defaults to stdout)"`
+	Expr   string                           `subcmd:"expr,,optional boolean filter expression applied before computing statistics"`
+	MapQ   int                              `subcmd:"mapq,0,report counts of records with mapping quality >= threshold and < threshold"`
+	Format flags.Enum[cliutil.OutputFormat] `subcmd:"format,text,output format: text or json"`
+	Output string                           `subcmd:"output,,output file path (defaults to stdout)"`
 }
 
 type statsCommand struct {
@@ -73,7 +59,7 @@ func (c *statsCommand) run(ctx context.Context, values any, args []string) error
 	if sf.Expr != "" {
 		opts = append(opts, paf.WithFilterExpr(sf.Expr))
 	}
-	return withIO(c.in, c.out, args, sf.Output, func(in io.Reader, out io.Writer) error {
+	return cliutil.WithIO(c.in, c.out, args, sf.Output, func(in io.Reader, out io.Writer) error {
 		s, err := paf.ComputeStats(ctx, in, opts...)
 		if err != nil {
 			return err
@@ -92,8 +78,8 @@ func sparseHistogram(h *[256]int64) map[uint8]int64 {
 	return m
 }
 
-func writeStats(out io.Writer, s *paf.Stats, format outputFormat, threshold uint8, showThreshold bool) error {
-	if format == formatJSON {
+func writeStats(out io.Writer, s *paf.Stats, format cliutil.OutputFormat, threshold uint8, showThreshold bool) error {
+	if format == cliutil.OutputJSON {
 		payload := statsJSON{
 			Stats:               *s,
 			MapQHistogram:       sparseHistogram(&s.MapQHistogram),
@@ -110,9 +96,7 @@ func writeStats(out io.Writer, s *paf.Stats, format outputFormat, threshold uint
 			payload.MapQAtLeast = &atLeast
 			payload.MapQBelow = &below
 		}
-		enc := json.NewEncoder(out)
-		enc.SetIndent("", "  ")
-		return enc.Encode(payload)
+		return cliutil.WriteJSON(out, payload)
 	}
 
 	if _, err := fmt.Fprintln(out, s.String()); err != nil {

@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"cloudeng.io/bio/cmd/internal/cliutil"
 )
 
 const testPAFData = "" +
@@ -289,10 +291,10 @@ func TestStatsCLIOutputAndJSONKeys(t *testing.T) {
 }
 
 func TestErrorMessage(t *testing.T) {
-	if got := errorMessage(errors.New("paf: line 1: bad")); got != "paf: line 1: bad" {
+	if got := cliutil.ErrorMessage("paf", errors.New("paf: line 1: bad")); got != "paf: line 1: bad" {
 		t.Errorf("got %q", got)
 	}
-	if got := errorMessage(errors.New("--expr is required")); got != "paf: --expr is required" {
+	if got := cliutil.ErrorMessage("paf", errors.New("--expr is required")); got != "paf: --expr is required" {
 		t.Errorf("got %q", got)
 	}
 }

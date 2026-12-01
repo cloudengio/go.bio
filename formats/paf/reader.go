@@ -13,6 +13,7 @@ import (
 	"iter"
 
 	"cloudeng.io/algo/container/stream"
+	"cloudeng.io/bio/formats/internal/textstream"
 )
 
 const (
@@ -102,42 +103,13 @@ func WithInternCapacity(n int) Option {
 	}
 }
 
-type interner struct {
-	m   map[string]string
-	cap int
-}
-
-func newInterner(capacity int) *interner {
-	if capacity <= 0 {
-		return nil
-	}
-	return &interner{
-		m:   make(map[string]string, min(capacity, 256)),
-		cap: capacity,
-	}
-}
-
-func (in *interner) get(b []byte) string {
-	if in == nil {
-		return string(b)
-	}
-	if s, ok := in.m[string(b)]; ok {
-		return s
-	}
-	s := string(b)
-	if len(in.m) < in.cap {
-		in.m[s] = s
-	}
-	return s
-}
-
 // Reader reads and parses PAF records from an io.Reader in batches suitable
 // for [cloudeng.io/algo/container/stream]. A Reader is not safe for concurrent
 // use.
 type Reader struct {
 	br       *bufio.Reader
 	lineBuf  []byte
-	intern   *interner
+	intern   *textstream.Interner
 	skipTags bool
 	lineNum  int
 	eof      bool
@@ -151,7 +123,7 @@ func NewReader(r io.Reader, opts ...Option) *Reader {
 func newReader(r io.Reader, o options) *Reader {
 	return &Reader{
 		br:       bufio.NewReaderSize(r, o.bufferSize),
-		intern:   newInterner(o.internCapacity),
+		intern:   textstream.NewInterner(o.internCapacity),
 		skipTags: o.skipTags,
 	}
 }
@@ -178,7 +150,7 @@ func (r *Reader) PopN(ctx context.Context, items []T) (int, bool, error) {
 	}
 	n := 0
 	for n < len(items) {
-		line, eof, err := r.readLine()
+		line, eof, err := textstream.ReadLine(r.br, &r.lineBuf, &r.lineNum)
 		if err != nil {
 			return n, true, err
 		}
@@ -201,40 +173,6 @@ func (r *Reader) PopN(ctx context.Context, items []T) (int, bool, error) {
 		}
 	}
 	return n, false, nil
-}
-
-func (r *Reader) readLine() (line []byte, eof bool, err error) {
-	raw, err := r.br.ReadSlice('\n')
-	if err == nil {
-		r.lineNum++
-		return trimLineEnding(raw), false, nil
-	}
-	if errors.Is(err, io.EOF) {
-		if len(raw) > 0 {
-			r.lineNum++
-			return trimLineEnding(raw), true, nil
-		}
-		return nil, true, nil
-	}
-	if !errors.Is(err, bufio.ErrBufferFull) {
-		return nil, true, err
-	}
-	r.lineBuf = append(r.lineBuf[:0], raw...)
-	for {
-		raw, err = r.br.ReadSlice('\n')
-		r.lineBuf = append(r.lineBuf, raw...)
-		if err == nil {
-			r.lineNum++
-			return trimLineEnding(r.lineBuf), false, nil
-		}
-		if errors.Is(err, io.EOF) {
-			r.lineNum++
-			return trimLineEnding(r.lineBuf), true, nil
-		}
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			return nil, true, err
-		}
-	}
 }
 
 func streamOptions(o options) []stream.Option {
