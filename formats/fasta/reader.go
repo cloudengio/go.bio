@@ -12,6 +12,7 @@ import (
 	"iter"
 
 	"cloudeng.io/algo/container/stream"
+	"cloudeng.io/bio/formats/internal/fastaparse"
 	"cloudeng.io/bio/formats/internal/streamutil"
 	"cloudeng.io/bio/formats/internal/textstream"
 )
@@ -206,7 +207,7 @@ func (r *Reader) processLine(line []byte) (T, bool, error) {
 		return T{}, false, nil
 	}
 	if line[0] == '>' {
-		id, desc, err := parseHeaderLine(line)
+		id, desc, err := fastaparse.ParseHeaderLine(line)
 		if err != nil {
 			return T{}, false, fmt.Errorf("line %d: %w", r.lineNum, err)
 		}
@@ -222,7 +223,7 @@ func (r *Reader) processLine(line []byte) (T, bool, error) {
 		return T{}, false, fmt.Errorf("line %d: %w", r.lineNum, ErrUnexpectedSequence)
 	}
 	var err error
-	r.cur.Seq, err = appendSeqLine(r.cur.Seq, line, r.alpha, r.uppercase)
+	r.cur.Seq, err = fastaparse.AppendSeqLine(r.cur.Seq, line, r.alpha, r.uppercase)
 	if err != nil {
 		return T{}, false, fmt.Errorf("line %d: %w", r.lineNum, err)
 	}

@@ -167,9 +167,234 @@ func TestOperandsCLI(t *testing.T) {
 	if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "fasta", "operands"); err != nil {
 		t.Fatalf("operands failed: %v", err)
 	}
-	for _, want := range []string{"id=", "seq-re=", "len=", "gc="} {
+	for _, want := range []string{"id=", "id-in=", "seq-re=", "seq-in=", "len=", "gc="} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing %q in operands output:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestIndexAndInteractiveLookupCLI(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	faPath := writeTestFile(t, dir, "ref.fa.gz", ""+
+		">chr1 human\nACGTACGTNNTTAAGGCC\n"+
+		">chr2 mouse\nGGGGAAAATTTTCCCC\n", true)
+	idxPath := filepath.Join(dir, "ref.fidx")
+
+	// Build FM-index from gzipped FASTA.
+	var out, errOut bytes.Buffer
+	if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "fasta", "index", "--sa-sample-rate=4", "--output="+idxPath, faPath); err != nil {
+		t.Fatalf("fasta index failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "indexed 2 sequences") {
+		t.Fatalf("unexpected index output: %q", out.String())
+	}
+
+	// Interactive lookups via --seq, --id, --rc, --count, --locate.
+	out.Reset()
+	if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "fasta", "lookup",
+		"--seq=ACGT", "--seq=GGCCTTAA", "--id=chr2", "--id=missing", "--rc", "--count", "--locate", idxPath); err != nil {
+		t.Fatalf("fasta lookup interactive failed: %v", err)
+	}
+	got := out.String()
+	for _, want := range []string{"ACGT\ttrue\tcount=2", "GGCCTTAA\ttrue\tcount=1\thits=chr1:10:-", "chr2\ttrue\tcount=1\n", "missing\tfalse\tcount=0"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in interactive lookup output:\n%s", want, got)
+		}
+	}
+}
+
+func TestLookupFilesAndKmerCLI(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	faPath := writeTestFile(t, dir, "ref.fa.gz", ""+
+		">chr1 human\nACGTACGTNNTTAAGGCC\n"+
+		">chr2 mouse\nGGGGAAAATTTTCCCC\n", true)
+	idxPath := filepath.Join(dir, "ref.fidx")
+	var out, errOut bytes.Buffer
+	if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "fasta", "index", "--sa-sample-rate=4", "--output="+idxPath, faPath); err != nil {
+		t.Fatalf("fasta index failed: %v", err)
+	}
+
+	// Lookup from FASTA query file (gzipped) with JSON output.
+	qPath := writeTestFile(t, dir, "queries.fa.gz", ">q1\nGGGGAAAA\n>q2\nZZZZ\n", true)
+	out.Reset()
+	if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "fasta", "lookup", "--format=json", idxPath, qPath); err != nil {
+		t.Fatalf("fasta lookup FASTA query file failed: %v", err)
+	}
+	var jsonRes []struct {
+		Query string `json:"query"`
+		Found bool   `json:"found"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &jsonRes); err != nil {
+		t.Fatalf("invalid json: %v\n%s", err, out.String())
+	}
+	if len(jsonRes) != 2 || !jsonRes[0].Found || jsonRes[1].Found {
+		t.Fatalf("unexpected JSON lookup results: %+v", jsonRes)
+	}
+
+	// Lookup line-delimited queries from stdin (both sequences and --ids).
+	out.Reset()
+	if err := createCLI(strings.NewReader("ACGT\nNOPE\n"), &out, &errOut).DispatchWithArgs(ctx, "fasta", "lookup", idxPath); err != nil {
+		t.Fatalf("fasta lookup stdin failed: %v", err)
+	}
+	if out.String() != "ACGT\ttrue\nNOPE\tfalse\n" {
+		t.Fatalf("unexpected stdin lookup output: %q", out.String())
+	}
+
+	out.Reset()
+	if err := createCLI(strings.NewReader("chr1\nchr3\n"), &out, &errOut).DispatchWithArgs(ctx, "fasta", "lookup", "--ids", idxPath); err != nil {
+		t.Fatalf("fasta lookup --ids stdin failed: %v", err)
+	}
+	if out.String() != "chr1\ttrue\nchr3\tfalse\n" {
+		t.Fatalf("unexpected stdin --ids output: %q", out.String())
+	}
+
+	// Build and query kmer index with --min-kmer-frac.
+	kIdxPath := filepath.Join(dir, "kmer.fidx")
+	out.Reset()
+	if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "fasta", "index", "--mode=kmer", "--k=4", "--output="+kIdxPath, faPath); err != nil {
+		t.Fatalf("fasta index kmer failed: %v", err)
+	}
+	out.Reset()
+	if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "fasta", "lookup", "--seq=GGGGCCCC", "--min-kmer-frac=0.2", kIdxPath); err != nil {
+		t.Fatalf("fasta lookup kmer failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "GGGGCCCC\ttrue\tkmers=") {
+		t.Fatalf("unexpected kmer lookup output: %q", out.String())
+	}
+}
+
+func TestLookupStdinDashAndErrors(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	faPath := writeTestFile(t, dir, "ref.fa", ">chr1\nACGTACGT\n", false)
+	idxPath := filepath.Join(dir, "ref.fidx")
+	var out, errOut bytes.Buffer
+	if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "fasta", "index", "--output="+idxPath, faPath); err != nil {
+		t.Fatalf("fasta index failed: %v", err)
+	}
+
+	// Explicit '-' query file reads from stdin.
+	out.Reset()
+	if err := createCLI(strings.NewReader("ACGT\n"), &out, &errOut).DispatchWithArgs(ctx, "fasta", "lookup", idxPath, "-"); err != nil {
+		t.Fatalf("fasta lookup '-' failed: %v", err)
+	}
+	if out.String() != "ACGT\ttrue\n" {
+		t.Fatalf("unexpected '-' lookup output: %q", out.String())
+	}
+
+	// Reject overwriting a query file via --output.
+	qPath := writeTestFile(t, dir, "q.txt", "ACGT\n", false)
+	if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "fasta", "lookup", "--output="+qPath, idxPath, qPath); err == nil {
+		t.Fatal("expected error when --output matches query file")
+	}
+
+	// Reject invalid --k=0 in kmer mode.
+	if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "fasta", "index", "--mode=kmer", "--k=0", "--output="+filepath.Join(dir, "bad.fidx"), faPath); err == nil {
+		t.Fatal("expected error for --k=0")
+	}
+}
+
+func runFasta(ctx context.Context, stdin string, args ...string) (string, error) {
+	var out, errOut bytes.Buffer
+	err := createCLI(strings.NewReader(stdin), &out, &errOut).DispatchWithArgs(ctx, "fasta", args...)
+	return out.String(), err
+}
+
+// buildLookupIndexes builds fm, id, kmer and fm-without-SA-samples indexes
+// of a 10-base poly-A reference.
+func buildLookupIndexes(ctx context.Context, t *testing.T) (fm, id, kmer, noSA string) {
+	t.Helper()
+	dir := t.TempDir()
+	faPath := writeTestFile(t, dir, "ref.fa", ">chr1\nAAAAAAAAAA\n", false)
+	fm = filepath.Join(dir, "fm.fidx")
+	id = filepath.Join(dir, "id.fidx")
+	kmer = filepath.Join(dir, "kmer.fidx")
+	noSA = filepath.Join(dir, "nosa.fidx")
+	for _, args := range [][]string{
+		{"--output=" + fm},
+		{"--mode=id", "--output=" + id},
+		{"--mode=kmer", "--k=4", "--output=" + kmer},
+		{"--sa-sample-rate=0", "--output=" + noSA},
+	} {
+		if _, err := runFasta(ctx, "", append(append([]string{"index"}, args...), faPath)...); err != nil {
+			t.Fatalf("index %v: %v", args, err)
+		}
+	}
+	return
+}
+
+func TestLookupMaxHits(t *testing.T) {
+	ctx := context.Background()
+	fmPath, _, _, _ := buildLookupIndexes(ctx, t)
+	// --max-hits bounds the locations reported and flags truncation.
+	got, err := runFasta(ctx, "", "lookup", "--locate", "--max-hits=3", "--seq=A", fmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(got, "A\ttrue\thits=chr1:") || strings.Count(got, ",") != 2 || !strings.HasSuffix(got, "\ttruncated\n") {
+		t.Fatalf("unexpected --max-hits output: %q", got)
+	}
+	got, err = runFasta(ctx, "", "lookup", "--locate", "--max-hits=0", "--seq=AAAAAAAAA", fmPath)
+	if err != nil || strings.Count(got, "chr1:") != 2 || strings.Contains(got, "truncated") {
+		t.Fatalf("unexpected unlimited output: %q, %v", got, err)
+	}
+}
+
+func TestLookupIndexChecks(t *testing.T) {
+	ctx := context.Background()
+	fmPath, idPath, kmerPath, noSAPath := buildLookupIndexes(ctx, t)
+	// Combinations that would otherwise silently find nothing are errors.
+	for _, tc := range [][]string{
+		{"lookup", "--seq=AAAA", idPath},
+		{"lookup", "--seq=AAAA", "--k=5", kmerPath},
+		{"lookup", "--seq=AAAA", "--locate", kmerPath},
+		{"lookup", "--seq=AAAA", "--locate", noSAPath},
+		{"lookup", "--max-hits=-1", "--seq=AAAA", fmPath},
+	} {
+		if _, err := runFasta(ctx, "", tc...); err == nil {
+			t.Errorf("%v: expected an error", tc)
+		}
+	}
+	// ID queries against an ID-only index are fine, and --locate does not
+	// apply to them.
+	if got, err := runFasta(ctx, "chr1\n", "lookup", "--ids", idPath); err != nil || got != "chr1\ttrue\n" {
+		t.Fatalf("id lookup: %q, %v", got, err)
+	}
+	if got, err := runFasta(ctx, "", "lookup", "--id=chr1", "--locate", idPath); err != nil || got != "chr1\ttrue\n" {
+		t.Fatalf("id lookup with --locate: %q, %v", got, err)
+	}
+	// The index's own k-mer size may be given explicitly.
+	if got, err := runFasta(ctx, "", "lookup", "--seq=AAAAA", "--k=4", kmerPath); err != nil || !strings.HasPrefix(got, "AAAAA\ttrue") {
+		t.Fatalf("kmer lookup: %q, %v", got, err)
+	}
+}
+
+func TestLookupStreamedJSON(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	faPath := writeTestFile(t, dir, "ref.fa", ">chr1\nACGTACGT\n", false)
+	idxPath := filepath.Join(dir, "ref.fidx")
+	var out, errOut bytes.Buffer
+	if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "fasta", "index", "--output="+idxPath, faPath); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		stdin string
+		n     int
+	}{{"", 0}, {"ACGT\n", 1}, {"ACGT\nTTTT\nCGTA\n", 3}} {
+		out.Reset()
+		if err := createCLI(strings.NewReader(tc.stdin), &out, &errOut).DispatchWithArgs(ctx, "fasta", "lookup", "--format=json", "--locate", idxPath); err != nil {
+			t.Fatal(err)
+		}
+		var res []lookupResult
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil || len(res) != tc.n {
+			t.Fatalf("%q: got %d results, err %v from:\n%s", tc.stdin, len(res), err, out.String())
+		}
+		if tc.n > 0 && (!res[0].Found || len(res[0].Locations) != 2) {
+			t.Fatalf("unexpected first result: %+v", res[0])
 		}
 	}
 }

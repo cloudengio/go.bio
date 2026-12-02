@@ -10,6 +10,20 @@ wrapped nucleotide/protein multi-FASTA, aligned FASTA, and NCBI/UniProt
 pipe-delimited headers).
 
 ## Constants
+### AlphabetAny, AlphabetDNA, AlphabetRNA, AlphabetProtein
+```go
+const (
+	// AlphabetAny accepts any printable non-whitespace ASCII byte (0x21..0x7e).
+	AlphabetAny = fastaparse.AlphabetAny
+	// AlphabetDNA accepts IUPAC DNA symbols (ACGTNRYSWKMBDHV) and gap characters (-, .).
+	AlphabetDNA = fastaparse.AlphabetDNA
+	// AlphabetRNA accepts IUPAC RNA symbols (ACGUNRYSWKMBDHV) and gap characters (-, .).
+	AlphabetRNA = fastaparse.AlphabetRNA
+	// AlphabetProtein accepts IUPAC amino acid symbols (ACDEFGHIKLMNPQRSTVWYBZXUO), stop (*), and gap characters (-, .).
+	AlphabetProtein = fastaparse.AlphabetProtein
+)
+```
+
 ### DefaultBatchSize, DefaultBatchBytes, DefaultBufferSize
 ```go
 const (
@@ -38,16 +52,16 @@ FASTA records.
 ### ErrEmptyHeader, ErrUnexpectedSequence, ErrInvalidSymbol, ErrMultipleRecords, ErrUnknownAlphabet
 ```go
 // ErrEmptyHeader indicates a '>' header line with no sequence identifier.
-ErrEmptyHeader = errors.New("empty sequence identifier")
+ErrEmptyHeader = fastaparse.ErrEmptyHeader
 // ErrUnexpectedSequence indicates sequence data before any '>' header line.
-ErrUnexpectedSequence = errors.New("sequence data before header")
+ErrUnexpectedSequence = fastaparse.ErrUnexpectedSequence
 // ErrInvalidSymbol indicates a sequence byte disallowed by the configured Alphabet.
-ErrInvalidSymbol = errors.New("invalid sequence symbol")
+ErrInvalidSymbol = fastaparse.ErrInvalidSymbol
 // ErrMultipleRecords indicates more than one record in the input to
 // ParseRecord.
-ErrMultipleRecords = errors.New("multiple records")
+ErrMultipleRecords = fastaparse.ErrMultipleRecords
 // ErrUnknownAlphabet indicates an unrecognised alphabet name.
-ErrUnknownAlphabet = errors.New("unknown alphabet")
+ErrUnknownAlphabet = fastaparse.ErrUnknownAlphabet
 
 ```
 
@@ -70,8 +84,11 @@ NewFilterParser returns a [boolexpr.Parser] pre-populated with operands for
 filtering FASTA records:
   - id=<glob>, id-re=<regexp>: match sequence ID (globs allow * and ? to
     match '/')
+  - id-in=<index>: true if sequence ID exists in the FASTA index
   - desc=<glob>, desc-re=<regexp>: match sequence Description
   - seq-re=<regexp>: match sequence bytes against a regular expression
+  - seq-in=<index>, seq-rc-in=<index>: true if sequence (or reverse
+    complement) exists in the FASTA index
   - len=[op]<int>: compare sequence length
   - gc=[op]<float>: compare GC fraction in [0, 1]
   - n-count=[op]<int>: compare count of 'N'/'n' bases
@@ -98,26 +115,9 @@ ParseFilter parses a boolean filter expression for FASTA records using
 ## Types
 ### Type Alphabet
 ```go
-type Alphabet uint8
+type Alphabet = fastaparse.Alphabet
 ```
 Alphabet selects sequence character validation performed while parsing.
-
-### Constants
-### AlphabetAny, AlphabetDNA, AlphabetRNA, AlphabetProtein
-```go
-const (
-	// AlphabetAny accepts any printable non-whitespace ASCII byte (0x21..0x7e).
-	AlphabetAny Alphabet = iota
-	// AlphabetDNA accepts IUPAC DNA symbols (ACGTNRYSWKMBDHV) and gap characters (-, .).
-	AlphabetDNA
-	// AlphabetRNA accepts IUPAC RNA symbols (ACGUNRYSWKMBDHV) and gap characters (-, .).
-	AlphabetRNA
-	// AlphabetProtein accepts IUPAC amino acid symbols (ACDEFGHIKLMNPQRSTVWYBZXUO), stop (*), and gap characters (-, .).
-	AlphabetProtein
-)
-```
-
-
 
 ### Functions
 
@@ -132,15 +132,6 @@ func ParseAlphabet(s string) (Alphabet, error)
 ```
 ParseAlphabet parses an alphabet name ("any", "dna", "rna" or "protein",
 case-insensitive). The empty string is treated as AlphabetAny.
-
-
-
-### Methods
-
-```go
-func (a Alphabet) String() string
-```
-String returns the alphabet's name as accepted by ParseAlphabet.
 
 
 

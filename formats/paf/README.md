@@ -76,7 +76,9 @@ filtering PAF records:
   - qname=<glob>, qname-re=<regexp>: match QueryName. Glob patterns support
     *, ? and [...] (with [!...] for negation) and, unlike path.Match,
     * and ? also match '/', as is common in PacBio and ONT read names.
+  - qname-in=<index>: true if QueryName exists in the FASTA index
   - tname=<glob>, tname-re=<regexp>: match TargetName
+  - tname-in=<index>: true if TargetName exists in the FASTA index
   - strand=<+|->: match Strand
   - qlen, qstart, qend, tlen, tstart, tend, matches, alen, mapq: integer
     comparisons supporting optional ==, !=, >=, <=, >, < prefixes
