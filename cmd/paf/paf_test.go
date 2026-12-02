@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"cloudeng.io/bio/cmd/internal/cliutil"
+	"cloudeng.io/bio/formats/fasta/index"
 )
 
 const testPAFData = "" +
@@ -296,5 +297,25 @@ func TestErrorMessage(t *testing.T) {
 	}
 	if got := cliutil.ErrorMessage("paf", errors.New("--expr is required")); got != "paf: --expr is required" {
 		t.Errorf("got %q", got)
+	}
+}
+
+func TestFilterCLIWithFASTAIndex(t *testing.T) {
+	ctx := context.Background()
+	idx, err := index.Build(ctx, strings.NewReader(">chr1\nACGT\n"), index.WithMode(index.ModeIDOnly))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxPath := filepath.Join(t.TempDir(), "targets.fidx")
+	if err := idx.Save(idxPath); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	if err := createCLI(strings.NewReader(testPAFData), &out, &errOut).DispatchWithArgs(ctx, "paf", "filter", "--expr=tname-in="+idxPath, "--count"); err != nil {
+		t.Fatalf("paf filter with tname-in failed: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "2" {
+		t.Fatalf("got count %q, want 2", out.String())
 	}
 }

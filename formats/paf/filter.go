@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"cloudeng.io/bio/formats/fasta/index"
 	"cloudeng.io/bio/formats/internal/filterutil"
 	"cloudeng.io/cmdutil/boolexpr"
 )
@@ -36,7 +37,9 @@ func (t T) Filter(expr boolexpr.T) bool {
 //   - qname=<glob>, qname-re=<regexp>: match QueryName. Glob patterns support
 //     *, ? and [...] (with [!...] for negation) and, unlike path.Match, *
 //     and ? also match '/', as is common in PacBio and ONT read names.
+//   - qname-in=<index>: true if QueryName exists in the FASTA index
 //   - tname=<glob>, tname-re=<regexp>: match TargetName
+//   - tname-in=<index>: true if TargetName exists in the FASTA index
 //   - strand=<+|->: match Strand
 //   - qlen, qstart, qend, tlen, tstart, tend, matches, alen, mapq: integer
 //     comparisons supporting optional ==, !=, >=, <=, >, < prefixes
@@ -52,8 +55,10 @@ func NewFilterParser() *boolexpr.Parser {
 	p := boolexpr.NewParser()
 	p.RegisterOperand("qname", filterutil.NewGlobOperand[T]("query name", func(r *T) string { return r.QueryName }))
 	p.RegisterOperand("qname-re", filterutil.NewRegexpOperand[T]("query name", func(r *T) string { return r.QueryName }))
+	p.RegisterOperand("qname-in", index.NewIDOperand[T]("query name", func(r *T) string { return r.QueryName }))
 	p.RegisterOperand("tname", filterutil.NewGlobOperand[T]("target name", func(r *T) string { return r.TargetName }))
 	p.RegisterOperand("tname-re", filterutil.NewRegexpOperand[T]("target name", func(r *T) string { return r.TargetName }))
+	p.RegisterOperand("tname-in", index.NewIDOperand[T]("target name", func(r *T) string { return r.TargetName }))
 	p.RegisterOperand("strand", newStrandOperand)
 
 	p.RegisterOperand("qlen", filterutil.NewIntOperand[T]("QueryLength", func(r *T) int64 { return r.QueryLength }))

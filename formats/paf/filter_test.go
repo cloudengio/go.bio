@@ -6,10 +6,12 @@ package paf_test
 
 import (
 	"context"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"cloudeng.io/bio/formats/fasta/index"
 	"cloudeng.io/bio/formats/paf"
 )
 
@@ -206,5 +208,35 @@ func TestExprUsesTags(t *testing.T) {
 		if got := paf.ExprUsesTags(expr); got != tc.want {
 			t.Errorf("ExprUsesTags(%q) = %v, want %v", tc.expr, got, tc.want)
 		}
+	}
+}
+
+func TestFilterWithFASTAIndex(t *testing.T) {
+	ctx := context.Background()
+	idx, err := index.Build(ctx, strings.NewReader(">chr1\nACGT\n>read2\nTTAA\n"), index.WithMode(index.ModeIDOnly))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxPath := filepath.Join(t.TempDir(), "ref.fidx")
+	if err := idx.Save(idxPath); err != nil {
+		t.Fatal(err)
+	}
+
+	exprT, err := paf.ParseFilter("tname-in=" + idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exprQ, err := paf.ParseFilter("qname-in=" + idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r1 := paf.T{QueryName: "read1", TargetName: "chr1"}
+	r2 := paf.T{QueryName: "read2", TargetName: "chr2"}
+	if !r1.Filter(exprT) || r1.Filter(exprQ) {
+		t.Fatalf("unexpected index filter match on r1")
+	}
+	if r2.Filter(exprT) || !r2.Filter(exprQ) {
+		t.Fatalf("unexpected index filter match on r2")
 	}
 }
