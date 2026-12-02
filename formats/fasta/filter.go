@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 
+	"cloudeng.io/bio/formats/fasta/index"
 	"cloudeng.io/bio/formats/internal/filterutil"
 	"cloudeng.io/cmdutil/boolexpr"
 )
@@ -22,8 +23,10 @@ func (t T) Filter(expr boolexpr.T) bool {
 // NewFilterParser returns a [boolexpr.Parser] pre-populated with operands for
 // filtering FASTA records:
 //   - id=<glob>, id-re=<regexp>: match sequence ID (globs allow * and ? to match '/')
+//   - id-in=<index>: true if sequence ID exists in the FASTA index
 //   - desc=<glob>, desc-re=<regexp>: match sequence Description
 //   - seq-re=<regexp>: match sequence bytes against a regular expression
+//   - seq-in=<index>, seq-rc-in=<index>: true if sequence (or reverse complement) exists in the FASTA index
 //   - len=[op]<int>: compare sequence length
 //   - gc=[op]<float>: compare GC fraction in [0, 1]
 //   - n-count=[op]<int>: compare count of 'N'/'n' bases
@@ -33,9 +36,12 @@ func NewFilterParser() *boolexpr.Parser {
 	p := boolexpr.NewParser()
 	p.RegisterOperand("id", filterutil.NewGlobOperand[T]("sequence ID", func(r *T) string { return r.ID }))
 	p.RegisterOperand("id-re", filterutil.NewRegexpOperand[T]("sequence ID", func(r *T) string { return r.ID }))
+	p.RegisterOperand("id-in", index.NewIDOperand[T]("sequence ID", func(r *T) string { return r.ID }))
 	p.RegisterOperand("desc", filterutil.NewGlobOperand[T]("description", func(r *T) string { return r.Description }))
 	p.RegisterOperand("desc-re", filterutil.NewRegexpOperand[T]("description", func(r *T) string { return r.Description }))
 	p.RegisterOperand("seq-re", newSeqRegexpOperand)
+	p.RegisterOperand("seq-in", index.NewSeqOperand[T]("sequence", func(r *T) []byte { return r.Seq }, false))
+	p.RegisterOperand("seq-rc-in", index.NewSeqOperand[T]("sequence", func(r *T) []byte { return r.Seq }, true))
 
 	p.RegisterOperand("len", filterutil.NewIntOperand[T]("sequence length", func(r *T) int64 { return r.Len() }))
 	p.RegisterOperand("gc", filterutil.NewFloatOperand[T]("GC content fraction", func(r *T) float64 { return r.GCContent() }))

@@ -1,0 +1,768 @@
+// Copyright 2026 cloudeng llc. All rights reserved.
+// Use of this source code is governed by the Apache-2.0
+// license that can be found in the LICENSE file.
+
+package index
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"cloudeng.io/bio/formats/internal/fastaparse"
+)
+
+// DefaultKmerSize is the default k-mer length used in [ModeKmer].
+const DefaultKmerSize = 31
+
+// Mode selects the indexing data structure built from a FASTA dataset.
+type Mode uint8
+
+const (
+	// ModeFMIndex builds an exact FM-Index (SA-IS + bit-sliced BWT + sampled SA)
+	// along with the sequence ID index.
+	ModeFMIndex Mode = iota
+	// ModeKmer builds a 16-bit Binary Fuse Filter over canonical ntHash k-mers
+	// along with the sequence ID index.
+	ModeKmer
+	// ModeIDOnly builds only the sequence ID index and metadata table.
+	ModeIDOnly
+)
+
+var modeNames = [...]string{
+	ModeFMIndex: "fm",
+	ModeKmer:    "kmer",
+	ModeIDOnly:  "id",
+}
+
+// Modes returns all supported indexing modes in a fixed order.
+func Modes() []Mode {
+	return []Mode{ModeFMIndex, ModeKmer, ModeIDOnly}
+}
+
+// String returns the mode name ("fm", "kmer", or "id").
+func (m Mode) String() string {
+	if int(m) < len(modeNames) {
+		return modeNames[m]
+	}
+	return fmt.Sprintf("Mode(%d)", m)
+}
+
+// ParseMode parses an indexing mode name ("fm", "fmindex", "kmer", or "id").
+func ParseMode(s string) (Mode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "fm", "fmindex", "fm-index":
+		return ModeFMIndex, nil
+	case "kmer", "k-mer":
+		return ModeKmer, nil
+	case "id", "id-only":
+		return ModeIDOnly, nil
+	default:
+		return 0, fmt.Errorf("fasta/index: unknown mode %q", s)
+	}
+}
+
+// Entry records metadata for a single indexed FASTA sequence.
+type Entry struct {
+	ID          string
+	Description string
+	Offset      uint64
+	Length      uint64
+}
+
+// Match identifies an occurrence of a query sequence inside an indexed record.
+type Match struct {
+	ID                string
+	Offset            uint64
+	ReverseComplement bool
+}
+
+type options struct {
+	mode         Mode
+	kmerSize     int
+	saSampleRate int
+	uppercase    bool
+	alpha        fastaparse.Alphabet
+	bufferSize   int
+}
+
+func defaultOptions() options {
+	return options{
+		mode:         ModeFMIndex,
+		kmerSize:     DefaultKmerSize,
+		saSampleRate: DefaultSASampleRate,
+		uppercase:    true,
+		alpha:        fastaparse.AlphabetAny,
+		bufferSize:   256 * 1024,
+	}
+}
+
+// Option configures [Build].
+type Option func(*options)
+
+// WithMode selects the indexing mode (default [ModeFMIndex]).
+func WithMode(m Mode) Option {
+	return func(o *options) { o.mode = m }
+}
+
+// WithKmerSize sets the k-mer length for [ModeKmer] (default [DefaultKmerSize]).
+// Values less than 1 fail validation in [Build] when [ModeKmer] is selected.
+func WithKmerSize(k int) Option {
+	return func(o *options) { o.kmerSize = k }
+}
+
+// WithSASampleRate sets the suffix-array sampling rate for coordinate locating
+// in [ModeFMIndex]. Must be 0 (disable Locate) or a power of 2 (default 32).
+func WithSASampleRate(rate int) Option {
+	return func(o *options) { o.saSampleRate = rate }
+}
+
+// WithUppercase controls whether sequences are uppercased before indexing
+// (default true, enabling case-insensitive lookups across soft-masked FASTA).
+// [ModeKmer] always folds ASCII case for A/C/G/T/U via canonical ntHash.
+func WithUppercase(uppercase bool) Option {
+	return func(o *options) { o.uppercase = uppercase }
+}
+
+// WithAlphabet configures sequence validation during [Build].
+func WithAlphabet(alpha fastaparse.Alphabet) Option {
+	return func(o *options) { o.alpha = alpha }
+}
+
+// WithBufferSize sets the read buffer size used during [Build].
+func WithBufferSize(n int) Option {
+	return func(o *options) {
+		if n > 0 {
+			o.bufferSize = n
+		}
+	}
+}
+
+// T is an in-memory sequence and ID index built from a FASTA dataset.
+// T is safe for concurrent read/lookup calls once built or loaded.
+type T struct {
+	mode       Mode
+	kmerSize   int
+	uppercase  bool
+	totalBases uint64
+	entries    []Entry
+	idFilter   *binaryFuse16
+	idMap      map[string]uint32
+	fm         *fmIndex
+	kmers      *binaryFuse16
+}
+
+// Build reads FASTA records from r and constructs a FASTA index.
+func Build(ctx context.Context, r io.Reader, opts ...Option) (*T, error) {
+	o := defaultOptions()
+	for _, fn := range opts {
+		fn(&o)
+	}
+	if o.mode == ModeKmer && o.kmerSize < 1 {
+		return nil, fmt.Errorf("fasta/index: k-mer size must be >= 1, got %d", o.kmerSize)
+	}
+
+	idx := &T{
+		mode:      o.mode,
+		kmerSize:  o.kmerSize,
+		uppercase: o.uppercase,
+		idMap:     make(map[string]uint32),
+	}
+
+	var text []byte
+	var kmerKeys []uint64
+	var idKeys []uint64
+
+	err := fastaparse.Stream(ctx, r, o.alpha, o.uppercase, o.bufferSize, func(id, desc string, seq []byte) error {
+		if _, dup := idx.idMap[id]; !dup {
+			idx.idMap[id] = uint32(len(idx.entries))
+			idKeys = append(idKeys, hashSeq64(id))
+		}
+		off := uint64(len(text))
+		switch o.mode {
+		case ModeFMIndex:
+			if len(text) > 0 {
+				text = append(text, 0x01) // inter-sequence separator
+				off = uint64(len(text))
+			}
+			text = append(text, seq...)
+		case ModeKmer:
+			hashKmers(seq, o.kmerSize, func(h uint64) {
+				kmerKeys = append(kmerKeys, h)
+			})
+		}
+		idx.entries = append(idx.entries, Entry{
+			ID:          id,
+			Description: desc,
+			Offset:      off,
+			Length:      uint64(len(seq)),
+		})
+		idx.totalBases += uint64(len(seq))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := idx.finalize(o.saSampleRate, text, idKeys, kmerKeys); err != nil {
+		return nil, err
+	}
+	return idx, nil
+}
+
+func (t *T) finalize(saRate int, text []byte, idKeys, kmerKeys []uint64) error {
+	var err error
+	if t.idFilter, err = buildBinaryFuse16(idKeys); err != nil {
+		return err
+	}
+	switch t.mode {
+	case ModeFMIndex:
+		if len(text) > 0 {
+			text = append(text, 0x00) // unique smallest sentinel
+			t.fm, err = buildFMIndex(text, saRate)
+			return err
+		}
+		return nil
+	case ModeKmer:
+		t.kmers, err = buildBinaryFuse16(kmerKeys)
+		return err
+	case ModeIDOnly:
+		return nil
+	default:
+		return fmt.Errorf("fasta/index: unsupported mode %d", t.mode)
+	}
+}
+
+// Mode returns the indexing mode used to build t.
+func (t *T) Mode() Mode {
+	if t == nil {
+		return ModeFMIndex
+	}
+	return t.mode
+}
+
+// KmerSize returns the configured k-mer size (for [ModeKmer]).
+func (t *T) KmerSize() int {
+	if t == nil {
+		return 0
+	}
+	return t.kmerSize
+}
+
+// NumSeqs returns the number of indexed FASTA records.
+func (t *T) NumSeqs() int {
+	if t == nil {
+		return 0
+	}
+	return len(t.entries)
+}
+
+// TotalBases returns the total sequence length across all indexed records.
+func (t *T) TotalBases() int64 {
+	if t == nil {
+		return 0
+	}
+	return int64(t.totalBases)
+}
+
+// HasID reports whether id is present in the indexed FASTA dataset.
+func (t *T) HasID(id string) bool {
+	if t == nil || len(t.entries) == 0 {
+		return false
+	}
+	if !t.idFilter.contains(hashSeq64(id)) {
+		return false
+	}
+	_, ok := t.idMap[id]
+	return ok
+}
+
+// Info returns metadata for the first indexed record with the given ID.
+func (t *T) Info(id string) (Entry, bool) {
+	if t == nil || len(t.entries) == 0 {
+		return Entry{}, false
+	}
+	if !t.idFilter.contains(hashSeq64(id)) {
+		return Entry{}, false
+	}
+	i, ok := t.idMap[id]
+	if !ok {
+		return Entry{}, false
+	}
+	return t.entries[i], true
+}
+
+func (t *T) normalizeQuery(seq []byte, stack *[256]byte) []byte {
+	if !t.uppercase {
+		return seq
+	}
+	needsUpper := false
+	for _, b := range seq {
+		if b >= 'a' && b <= 'z' {
+			needsUpper = true
+			break
+		}
+	}
+	if !needsUpper {
+		return seq
+	}
+	var dst []byte
+	if len(seq) <= len(stack) {
+		dst = stack[:len(seq)]
+	} else {
+		dst = make([]byte, len(seq))
+	}
+	for i, b := range seq {
+		if b >= 'a' && b <= 'z' {
+			b -= 'a' - 'A'
+		}
+		dst[i] = b
+	}
+	return dst
+}
+
+// Contains reports whether seq exists in the index. In [ModeFMIndex], this is
+// exact subsequence existence; in [ModeKmer], it checks whether all k-mers of
+// seq are present in the Binary Fuse Filter. Always returns false in
+// [ModeIDOnly] or for empty queries.
+func (t *T) Contains(seq []byte) bool {
+	if t == nil || len(seq) == 0 {
+		return false
+	}
+	var stack [256]byte
+	q := t.normalizeQuery(seq, &stack)
+	switch t.mode {
+	case ModeFMIndex:
+		return t.fm != nil && t.fm.contains(q)
+	case ModeKmer:
+		if t.kmers == nil || len(q) < t.kmerSize {
+			return false
+		}
+		allFound := true
+		total := 0
+		hashKmers(q, t.kmerSize, func(h uint64) {
+			total++
+			if allFound && !t.kmers.contains(h) {
+				allFound = false
+			}
+		})
+		return total > 0 && allFound
+	default:
+		return false
+	}
+}
+
+// ContainsRC reports whether seq or its reverse complement exists in the index.
+func (t *T) ContainsRC(seq []byte) bool {
+	if t == nil || len(seq) == 0 {
+		return false
+	}
+	if t.Contains(seq) {
+		return true
+	}
+	if t.mode == ModeKmer {
+		// ntHash canonical k-mers already represent both strands; if Contains
+		// returned false, reverse complement has the same canonical hashes.
+		return false
+	}
+	var stack [256]byte
+	q := t.normalizeQuery(seq, &stack)
+	var rcStack [256]byte
+	rc := reverseComplementInto(q, &rcStack)
+	return t.fm != nil && t.fm.contains(rc)
+}
+
+// ContainsKmers evaluates k-mer containment of seq against the index, returning
+// the matching k-mer count, total k-mers tested, and whether hits/total >=
+// minFraction. In [ModeFMIndex], k defaults to [DefaultKmerSize] unless k > 0
+// is passed.
+func (t *T) ContainsKmers(seq []byte, k int, minFraction float64) (hits, total int, ok bool) {
+	if t == nil || len(seq) == 0 {
+		return 0, 0, false
+	}
+	if t.mode == ModeKmer {
+		k = t.kmerSize
+	} else if k <= 0 {
+		k = DefaultKmerSize
+	}
+	if len(seq) < k {
+		return 0, 0, false
+	}
+	var stack [256]byte
+	q := t.normalizeQuery(seq, &stack)
+	switch t.mode {
+	case ModeKmer:
+		if t.kmers == nil {
+			return 0, 0, false
+		}
+		hashKmers(q, k, func(h uint64) {
+			total++
+			if t.kmers.contains(h) {
+				hits++
+			}
+		})
+	case ModeFMIndex:
+		if t.fm == nil {
+			return 0, 0, false
+		}
+		var rcStack [256]byte
+		for i := 0; i <= len(q)-k; i++ {
+			total++
+			sub := q[i : i+k]
+			if t.fm.contains(sub) || t.fm.contains(reverseComplementInto(sub, &rcStack)) {
+				hits++
+			}
+		}
+	default:
+		return 0, 0, false
+	}
+	if total == 0 {
+		return 0, 0, false
+	}
+	return hits, total, float64(hits)/float64(total) >= minFraction
+}
+
+// Count returns the exact number of occurrences of seq in [ModeFMIndex] (or
+// 0/1 in [ModeKmer]).
+func (t *T) Count(seq []byte) int64 {
+	if t == nil || len(seq) == 0 {
+		return 0
+	}
+	var stack [256]byte
+	q := t.normalizeQuery(seq, &stack)
+	switch t.mode {
+	case ModeFMIndex:
+		if t.fm == nil {
+			return 0
+		}
+		return t.fm.count(q)
+	case ModeKmer:
+		if t.Contains(q) {
+			return 1
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+// CountRC returns the total occurrences of seq and its reverse complement (avoiding
+// double-counting palindromic sequences).
+func (t *T) CountRC(seq []byte) int64 {
+	if t == nil || len(seq) == 0 {
+		return 0
+	}
+	if t.mode == ModeKmer {
+		if t.Contains(seq) {
+			return 1
+		}
+		return 0
+	}
+	if t.fm == nil {
+		return 0
+	}
+	var stack [256]byte
+	q := t.normalizeQuery(seq, &stack)
+	cnt := t.fm.count(q)
+	var rcStack [256]byte
+	rc := reverseComplementInto(q, &rcStack)
+	if !bytes.Equal(q, rc) {
+		cnt += t.fm.count(rc)
+	}
+	return cnt
+}
+
+// Locate returns up to limit exact hit locations (or all hits if limit <= 0)
+// for seq in [ModeFMIndex]. Returns nil if SA sampling was disabled or mode is
+// not [ModeFMIndex].
+func (t *T) Locate(seq []byte, limit int) []Match {
+	if t == nil || len(seq) == 0 || t.mode != ModeFMIndex || t.fm == nil {
+		return nil
+	}
+	var stack [256]byte
+	q := t.normalizeQuery(seq, &stack)
+	return t.positionsToMatches(t.fm.locate(q, limit), false)
+}
+
+// LocateRC returns up to limit exact hit locations on both forward and reverse
+// complement strands in [ModeFMIndex].
+func (t *T) LocateRC(seq []byte, limit int) []Match {
+	if t == nil || len(seq) == 0 || t.mode != ModeFMIndex || t.fm == nil {
+		return nil
+	}
+	var stack [256]byte
+	q := t.normalizeQuery(seq, &stack)
+	fwd := t.positionsToMatches(t.fm.locate(q, limit), false)
+	if limit > 0 && len(fwd) >= limit {
+		return fwd
+	}
+	var rcStack [256]byte
+	rc := reverseComplementInto(q, &rcStack)
+	if bytes.Equal(q, rc) {
+		return fwd
+	}
+	rem := 0
+	if limit > 0 {
+		rem = limit - len(fwd)
+	}
+	rev := t.positionsToMatches(t.fm.locate(rc, rem), true)
+	return append(fwd, rev...)
+}
+
+func (t *T) positionsToMatches(positions []uint64, rc bool) []Match {
+	if len(positions) == 0 {
+		return nil
+	}
+	matches := make([]Match, 0, len(positions))
+	for _, pos := range positions {
+		idx := sort.Search(len(t.entries), func(i int) bool {
+			return t.entries[i].Offset > pos
+		}) - 1
+		if idx < 0 {
+			continue
+		}
+		e := t.entries[idx]
+		if pos < e.Offset || pos >= e.Offset+e.Length {
+			continue
+		}
+		matches = append(matches, Match{
+			ID:                e.ID,
+			Offset:            pos - e.Offset,
+			ReverseComplement: rc,
+		})
+	}
+	return matches
+}
+
+var rcTable [256]byte
+
+func init() {
+	for i := range rcTable {
+		rcTable[i] = byte(i)
+	}
+	pairs := [][2]byte{
+		{'A', 'T'}, {'C', 'G'},
+		{'R', 'Y'}, {'K', 'M'}, {'B', 'V'}, {'D', 'H'},
+	}
+	for _, p := range pairs {
+		a, b := p[0], p[1]
+		rcTable[a], rcTable[b] = b, a
+		rcTable[a+'a'-'A'], rcTable[b+'a'-'A'] = b+'a'-'A', a+'a'-'A'
+	}
+	rcTable['U'], rcTable['u'] = 'A', 'a'
+}
+
+// ReverseComplement returns the reverse complement of seq.
+func ReverseComplement(seq []byte) []byte {
+	return reverseComplementInto(seq, nil)
+}
+
+func reverseComplementInto(seq []byte, stack *[256]byte) []byte {
+	var out []byte
+	if stack != nil && len(seq) <= len(stack) {
+		out = stack[:len(seq)]
+	} else {
+		out = make([]byte, len(seq))
+	}
+	for i, b := range seq {
+		out[len(seq)-1-i] = rcTable[b]
+	}
+	return out
+}
+
+var fileMagic = [8]byte{'F', 'I', 'D', 'X', 1, 0, 0, 0}
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// WriteTo serializes the index in a compact binary format to w.
+func (t *T) WriteTo(w io.Writer) (int64, error) {
+	bwBuf := bufio.NewWriterSize(w, 64*1024)
+	cw := &countingWriter{w: bwBuf}
+	bw := &binWriter{w: cw}
+
+	bw.writeBytes(fileMagic[:])
+	bw.write(uint8(t.mode))
+	bw.write(uint32(t.kmerSize))
+	var upper uint8
+	if t.uppercase {
+		upper = 1
+	}
+	bw.write(upper)
+	bw.write(t.totalBases)
+	bw.write(uint32(len(t.entries)))
+	for _, e := range t.entries {
+		bw.writeStr(e.ID)
+		bw.writeStr(e.Description)
+		bw.write(e.Offset)
+		bw.write(e.Length)
+	}
+	if bw.err != nil {
+		return cw.n, bw.err
+	}
+	if err := t.idFilter.writeTo(cw); err != nil {
+		return cw.n, err
+	}
+	if err := t.writePayload(cw); err != nil {
+		return cw.n, err
+	}
+	if err := bwBuf.Flush(); err != nil {
+		return cw.n, err
+	}
+	return cw.n, nil
+}
+
+func (t *T) writePayload(w io.Writer) error {
+	switch t.mode {
+	case ModeFMIndex:
+		var hasFM uint8
+		if t.fm != nil {
+			hasFM = 1
+		}
+		if err := binary.Write(w, binary.LittleEndian, hasFM); err != nil {
+			return err
+		}
+		if hasFM == 1 {
+			return t.fm.writeTo(w)
+		}
+	case ModeKmer:
+		return t.kmers.writeTo(w)
+	}
+	return nil
+}
+
+// Read deserializes an index written by [T.WriteTo] from r.
+func Read(r io.Reader) (*T, error) {
+	buf := bufio.NewReaderSize(r, 64*1024)
+	br := &binReader{r: buf}
+	var magic [8]byte
+	br.readFull(magic[:])
+	if br.err != nil {
+		return nil, br.err
+	}
+	if magic != fileMagic {
+		return nil, errors.New("fasta/index: invalid index file header")
+	}
+	var modeByte, upper uint8
+	var kmerSize, numEntries uint32
+	var totalBases uint64
+	br.read(&modeByte)
+	br.read(&kmerSize)
+	br.read(&upper)
+	br.read(&totalBases)
+	br.read(&numEntries)
+	if br.err != nil {
+		return nil, br.err
+	}
+
+	if Mode(modeByte) > ModeIDOnly {
+		return nil, fmt.Errorf("fasta/index: unsupported mode %d", modeByte)
+	}
+	if Mode(modeByte) == ModeKmer && kmerSize < 1 {
+		return nil, fmt.Errorf("fasta/index: invalid k-mer size %d", kmerSize)
+	}
+
+	prealloc := int(min(numEntries, 65536))
+	t := &T{
+		mode:       Mode(modeByte),
+		kmerSize:   int(kmerSize),
+		uppercase:  upper != 0,
+		totalBases: totalBases,
+		entries:    make([]Entry, 0, prealloc),
+		idMap:      make(map[string]uint32, prealloc),
+	}
+	for i := range numEntries {
+		e := Entry{
+			ID:          br.readStr(),
+			Description: br.readStr(),
+		}
+		br.read(&e.Offset)
+		br.read(&e.Length)
+		if br.err != nil {
+			return nil, br.err
+		}
+		t.entries = append(t.entries, e)
+		if _, dup := t.idMap[e.ID]; !dup {
+			t.idMap[e.ID] = i
+		}
+	}
+	var err error
+	if t.idFilter, err = readBinaryFuse16(buf); err != nil {
+		return nil, err
+	}
+	if err := t.readPayload(buf); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func (t *T) readPayload(r io.Reader) error {
+	var err error
+	switch t.mode {
+	case ModeFMIndex:
+		var hasFM uint8
+		if err := binary.Read(r, binary.LittleEndian, &hasFM); err != nil {
+			return err
+		}
+		if hasFM == 1 {
+			t.fm, err = readFMIndex(r)
+			return err
+		}
+		return nil
+	case ModeKmer:
+		t.kmers, err = readBinaryFuse16(r)
+		return err
+	case ModeIDOnly:
+		return nil
+	default:
+		return fmt.Errorf("fasta/index: unsupported mode %d", t.mode)
+	}
+}
+
+// Save writes the index atomically to path.
+func (t *T) Save(path string) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := t.WriteTo(f); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// Open reads an index from path.
+func Open(path string) (*T, error) {
+	f, err := os.Open(path) // #nosec G304 -- user-supplied index path
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return Read(f)
+}

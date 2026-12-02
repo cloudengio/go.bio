@@ -11,7 +11,7 @@ import (
 )
 
 const cmdSpecYAML = `name: fasta
-summary: filter and compute statistics on FASTA sequence files
+summary: filter, index, lookup, and compute statistics on FASTA sequence files
 commands:
   - name: filter
     summary: filter records in a FASTA file using a boolean expression
@@ -21,6 +21,15 @@ commands:
     summary: compute summary and contiguity statistics for a FASTA file
     arguments:
       - "[file] - FASTA file to read (supports gzip; defaults to stdin)"
+  - name: index
+    summary: build a sequence and ID index from a FASTA file
+    arguments:
+      - "[file] - FASTA file to index (supports gzip; defaults to stdin)"
+  - name: lookup
+    summary: check whether query sequences or IDs exist in a FASTA index
+    arguments:
+      - "<index> - FASTA index file created by 'fasta index'"
+      - "[query-file]... - optional query file(s) (FASTA or one query per line; supports gzip)"
   - name: operands
     summary: list available filter operands
 `
@@ -35,6 +44,12 @@ func createCLI(in io.Reader, out, errOut io.Writer) *subcmd.CommandSetYAML {
 
 	scmd := &statsCommand{in: in, out: out}
 	cli.Set("stats").MustRunner(scmd.run, &statsFlags{})
+
+	icmd := &indexCommand{in: in, out: out}
+	cli.Set("index").MustRunner(icmd.run, &indexFlags{})
+
+	lcmd := &lookupCommand{in: in, out: out}
+	cli.Set("lookup").MustRunner(lcmd.run, &lookupFlags{})
 
 	return cli
 }

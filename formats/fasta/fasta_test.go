@@ -8,12 +8,14 @@ import (
 	"context"
 	"errors"
 	"math"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"cloudeng.io/algo/container/stream"
 	"cloudeng.io/bio/formats/fasta"
+	"cloudeng.io/bio/formats/fasta/index"
 )
 
 const sampleFASTA = "" +
@@ -343,6 +345,32 @@ func TestStatsFilterAndMerge(t *testing.T) {
 	empty.Merge(&filtered)
 	if empty.Records != 3 || empty.N50() != 80 {
 		t.Fatalf("unexpected merged stats: %+v", empty)
+	}
+}
+
+func TestFilterWithIndex(t *testing.T) {
+	ctx := context.Background()
+	idx, err := index.Build(ctx, strings.NewReader(">ref1\nACGTACGT\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxPath := filepath.Join(t.TempDir(), "ref.fidx")
+	if err := idx.Save(idxPath); err != nil {
+		t.Fatal(err)
+	}
+
+	expr, err := fasta.ParseFilter("id-in=" + idxPath + " || seq-rc-in=" + idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !(fasta.T{ID: "ref1", Seq: []byte("TTTT")}).Filter(expr) {
+		t.Fatal("expected id-in match")
+	}
+	if !(fasta.T{ID: "other", Seq: []byte("ACGT")}).Filter(expr) {
+		t.Fatal("expected seq-rc-in match")
+	}
+	if (fasta.T{ID: "other", Seq: []byte("GGGG")}).Filter(expr) {
+		t.Fatal("expected no match")
 	}
 }
 
