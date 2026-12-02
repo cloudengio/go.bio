@@ -160,7 +160,7 @@ func (t T) AppendText(b []byte) ([]byte, error) {
 // ParseLine parses a single PAF line (with or without a trailing \n or \r\n).
 func ParseLine(line []byte) (T, error) {
 	line = textstream.TrimLineEnding(line)
-	return parseLine(line, nil, false)
+	return parseLine(line, nil, false, false, nil)
 }
 
 // Parse parses a single PAF line string (with or without a trailing \n or \r\n).
@@ -212,7 +212,7 @@ func nextStrandField(b []byte) (byte, []byte, error) {
 	return f[0], rest, nil
 }
 
-func parseLine(line []byte, in *textstream.Interner, skipTags bool) (T, error) {
+func parseLine(line []byte, in *textstream.Interner, skipTags, filterTags bool, tagKeys [][2]byte) (T, error) {
 	var rec T
 	var err error
 	rest := line
@@ -250,7 +250,7 @@ func parseLine(line []byte, in *textstream.Interner, skipTags bool) (T, error) {
 	rec.MappingQuality = uint8(mapQ)
 
 	if more && !skipTags {
-		rec.Tags, err = parseTags(rest, in)
+		rec.Tags, err = parseTags(rest, in, filterTags, tagKeys)
 		if err != nil {
 			return T{}, err
 		}
@@ -290,20 +290,21 @@ func nextIntField(b []byte) (int64, []byte, error) {
 
 // parseTags parses the optional tags. Empty fields, such as those produced
 // by a trailing tab, are ignored.
-func parseTags(rest []byte, in *textstream.Interner) ([]Tag, error) {
-	n := bytes.Count(rest, []byte{'\t'}) + 1
+func parseTags(rest []byte, in *textstream.Interner, filterTags bool, tagKeys [][2]byte) ([]Tag, error) {
 	var tags []Tag
 	for {
 		f, next, more := nextField(rest)
 		if len(f) > 0 {
-			if tags == nil {
-				tags = make([]Tag, 0, n)
-			}
-			tag, err := parseTag(f, in)
+			tag, keep, err := parseTagFiltered(f, in, filterTags, tagKeys)
 			if err != nil {
 				return nil, err
 			}
-			tags = append(tags, tag)
+			if keep {
+				if tags == nil {
+					tags = make([]Tag, 0, initTagCap(rest, filterTags, tagKeys))
+				}
+				tags = append(tags, tag)
+			}
 		}
 		if !more {
 			return tags, nil
@@ -312,29 +313,52 @@ func parseTags(rest []byte, in *textstream.Interner) ([]Tag, error) {
 	}
 }
 
+func initTagCap(rest []byte, filterTags bool, tagKeys [][2]byte) int {
+	if filterTags {
+		return max(len(tagKeys), 1)
+	}
+	return bytes.Count(rest, []byte{'\t'}) + 1
+}
+
+func matchTagKey(f []byte, tagKeys [][2]byte) bool {
+	for _, k := range tagKeys {
+		if f[0] == k[0] && f[1] == k[1] {
+			return true
+		}
+	}
+	return false
+}
+
 func isAlpha(c byte) bool { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
 
 func isAlnum(c byte) bool { return isAlpha(c) || (c >= '0' && c <= '9') }
 
-// parseTag parses a TAG:TYPE:VALUE field. The key must match
-// [A-Za-z][A-Za-z0-9] and an 'A' value must be a single character; other
-// values are validated lazily by the Tag accessors.
-func parseTag(f []byte, in *textstream.Interner) (Tag, error) {
+func parseTagFiltered(f []byte, in *textstream.Interner, filterTags bool, tagKeys [][2]byte) (Tag, bool, error) {
 	if len(f) < 5 || f[2] != ':' || f[4] != ':' || !isAlpha(f[0]) || !isAlnum(f[1]) {
-		return Tag{}, fmt.Errorf("%w: %q", ErrInvalidTag, f)
+		return Tag{}, false, fmt.Errorf("%w: %q", ErrInvalidTag, f)
 	}
-	switch f[3] {
-	case 'A':
-		if len(f) != 6 {
-			return Tag{}, fmt.Errorf("%w: expected single character for 'A' tag: %q", ErrInvalidTag, f)
-		}
-	case 'i', 'f', 'Z', 'H', 'B':
-	default:
-		return Tag{}, fmt.Errorf("%w: %q", ErrInvalidTagType, f[3])
+	if err := validateTagValue(f); err != nil {
+		return Tag{}, false, err
+	}
+	if filterTags && !matchTagKey(f, tagKeys) {
+		return Tag{}, false, nil
 	}
 	return Tag{
 		Key:   in.Get(f[:2]),
 		Type:  f[3],
 		Value: string(f[5:]),
-	}, nil
+	}, true, nil
+}
+
+func validateTagValue(f []byte) error {
+	switch f[3] {
+	case 'A':
+		if len(f) != 6 {
+			return fmt.Errorf("%w: expected single character for 'A' tag: %q", ErrInvalidTag, f)
+		}
+	case 'i', 'f', 'Z', 'H', 'B':
+	default:
+		return fmt.Errorf("%w: %q", ErrInvalidTagType, f[3])
+	}
+	return nil
 }

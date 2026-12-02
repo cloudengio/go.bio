@@ -428,6 +428,29 @@ func BenchmarkScanner(b *testing.B) {
 	}
 }
 
+func TestWithTagKeys(t *testing.T) {
+	ctx := context.Background()
+	sc := paf.NewScanner(strings.NewReader(samplePAF), paf.WithTagKeys("dv"))
+	defer func() { _ = sc.Close() }()
+	var got []paf.T
+	for sc.Scan(ctx) {
+		got = append(got, sc.Data())
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d records, want 3", len(got))
+	}
+	wantTags := []paf.Tag{{Key: "dv", Type: 'f', Value: "0.0123"}}
+	if !reflect.DeepEqual(got[0].Tags, wantTags) {
+		t.Fatalf("got tags %+v, want %+v", got[0].Tags, wantTags)
+	}
+	if len(got[1].Tags) != 0 || len(got[2].Tags) != 0 {
+		t.Fatalf("unexpected retained tags: %+v, %+v", got[1].Tags, got[2].Tags)
+	}
+}
+
 func BenchmarkScannerSkipTags(b *testing.B) {
 	const linesPerInput = 10000
 	data := strings.Repeat("read1\t1000\t10\t990\t+\tchr1\t500000\t100\t1080\t950\t980\t60\ttp:A:P\tcm:i:120\n", linesPerInput)

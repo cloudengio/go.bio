@@ -159,6 +159,14 @@ WithStreamOptions appends additional stream.Option values to the underlying
 stream.Scanner or stream.Iter.
 
 
+```go
+func WithTagKeys(keys ...string) Option
+```
+WithTagKeys restricts retained optional SAM-style tags to the specified
+2-character tag keys (e.g. "de", "dv"), avoiding allocations for unretained
+tags on large PAF files. Calling WithTagKeys with no keys discards all tags.
+
+
 
 
 ### Type Reader
