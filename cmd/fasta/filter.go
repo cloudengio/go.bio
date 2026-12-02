@@ -66,9 +66,8 @@ func (c *filterCommand) run(ctx context.Context, values any, args []string) erro
 		f := cliutil.Filter[fasta.T]{
 			Expr:      expr,
 			CountOnly: fv.Count,
-			AppendRecord: func(b []byte, rec *fasta.T) []byte {
-				b, _ = rec.AppendWrapped(b, fv.Width)
-				return b
+			AppendRecordErr: func(b []byte, rec *fasta.T) ([]byte, error) {
+				return rec.AppendWrapped(b, fv.Width)
 			},
 		}
 		return f.Run(ctx, sc, out)

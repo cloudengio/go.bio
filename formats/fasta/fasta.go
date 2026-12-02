@@ -7,6 +7,7 @@ package fasta
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 
 	"cloudeng.io/bio/formats/internal/fastaparse"
@@ -207,8 +208,10 @@ func (t T) AppendText(b []byte) ([]byte, error) {
 
 // AppendWrapped appends the FASTA representation of t to b, wrapping sequence
 // lines at width columns (or on a single line if width <= 0), without a
-// trailing newline.
+// trailing newline. It returns an error if any emitted sequence line would
+// begin with a FASTA control marker ('>', '#', or ';').
 func (t T) AppendWrapped(b []byte, width int) ([]byte, error) {
+	origLen := len(b)
 	b = append(b, '>')
 	b = append(b, t.ID...)
 	if t.Description != "" {
@@ -220,9 +223,15 @@ func (t T) AppendWrapped(b []byte, width int) ([]byte, error) {
 	}
 	b = append(b, '\n')
 	if width <= 0 || len(t.Seq) <= width {
+		if err := checkSeqLineStart(t.Seq[0]); err != nil {
+			return b[:origLen], err
+		}
 		return append(b, t.Seq...), nil
 	}
 	for i := 0; i < len(t.Seq); i += width {
+		if err := checkSeqLineStart(t.Seq[i]); err != nil {
+			return b[:origLen], err
+		}
 		if i > 0 {
 			b = append(b, '\n')
 		}
@@ -230,6 +239,15 @@ func (t T) AppendWrapped(b []byte, width int) ([]byte, error) {
 		b = append(b, t.Seq[i:end]...)
 	}
 	return b, nil
+}
+
+func checkSeqLineStart(c byte) error {
+	switch c {
+	case '>', '#', ';':
+		return fmt.Errorf("fasta: wrapped sequence line cannot start with %q", c)
+	default:
+		return nil
+	}
 }
 
 // ParseRecord parses a single FASTA record from data, using the same rules

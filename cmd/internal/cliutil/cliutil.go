@@ -312,6 +312,9 @@ type Filter[R any] struct {
 	// AppendRecord appends the output form of rec, without a trailing
 	// newline, to b.
 	AppendRecord func(b []byte, rec *R) []byte
+	// AppendRecordErr, if non-nil, is used in preference to AppendRecord
+	// and may return an error to abort filtering.
+	AppendRecordErr func(b []byte, rec *R) ([]byte, error)
 	// Header, if not nil, is called once, after the first record has been
 	// scanned or the input has been exhausted, and its result is written
 	// before any records.
@@ -366,7 +369,15 @@ func (f Filter[R]) write(ctx context.Context, sc *stream.Scanner[R], out io.Writ
 		if f.CountOnly {
 			continue
 		}
-		buf = f.AppendRecord(buf[:0], &rec)
+		if f.AppendRecordErr != nil {
+			var err error
+			buf, err = f.AppendRecordErr(buf[:0], &rec)
+			if err != nil {
+				return matched, err
+			}
+		} else {
+			buf = f.AppendRecord(buf[:0], &rec)
+		}
 		buf = append(buf, '\n')
 		if _, err := bw.Write(buf); err != nil {
 			return matched, err

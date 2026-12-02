@@ -174,3 +174,31 @@ func TestCountsGC(t *testing.T) {
 		t.Errorf("Add: %+v", total)
 	}
 }
+
+type cancelAfterFirstRead struct {
+	data   string
+	cancel context.CancelFunc
+	sent   bool
+}
+
+func (c *cancelAfterFirstRead) Read(p []byte) (int, error) {
+	if !c.sent {
+		c.sent = true
+		n := copy(p, c.data)
+		return n, nil
+	}
+	c.cancel()
+	return copy(p, "ACGT\n"), nil
+}
+
+func TestPopNCanceledMidRecord(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	src := &cancelAfterFirstRead{data: ">big\nACGT\n", cancel: cancel}
+	r := fasta.NewReader(src)
+	var items [4]fasta.T
+	_, _, err := r.PopN(ctx, items[:])
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+}
