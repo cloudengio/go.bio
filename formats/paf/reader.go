@@ -7,12 +7,12 @@ package paf
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"iter"
 
 	"cloudeng.io/algo/container/stream"
+	"cloudeng.io/bio/formats/internal/streamutil"
 	"cloudeng.io/bio/formats/internal/textstream"
 )
 
@@ -28,17 +28,17 @@ const (
 )
 
 type options struct {
-	batchSize      int
-	bufferSize     int
+	streamutil.ReaderOptions
 	internCapacity int
 	skipTags       bool
-	streamOpts     []stream.Option
 }
 
 func defaultOptions() options {
 	return options{
-		batchSize:      DefaultBatchSize,
-		bufferSize:     DefaultBufferSize,
+		ReaderOptions: streamutil.ReaderOptions{
+			BatchSize:  DefaultBatchSize,
+			BufferSize: DefaultBufferSize,
+		},
 		internCapacity: DefaultInternCapacity,
 	}
 }
@@ -50,11 +50,7 @@ type Option func(*options)
 // Values less than 1 use DefaultBatchSize.
 func WithBatchSize(n int) Option {
 	return func(o *options) {
-		if n >= 1 {
-			o.batchSize = n
-		} else {
-			o.batchSize = DefaultBatchSize
-		}
+		o.SetBatchSize(n, DefaultBatchSize)
 	}
 }
 
@@ -62,7 +58,7 @@ func WithBatchSize(n int) Option {
 // Zero disables prefetching.
 func WithPrefetch(n int) Option {
 	return func(o *options) {
-		o.streamOpts = append(o.streamOpts, stream.WithPrefetch(n))
+		o.AddStreamOptions(stream.WithPrefetch(n))
 	}
 }
 
@@ -70,7 +66,7 @@ func WithPrefetch(n int) Option {
 // stream.Scanner or stream.Iter.
 func WithStreamOptions(opts ...stream.Option) Option {
 	return func(o *options) {
-		o.streamOpts = append(o.streamOpts, opts...)
+		o.AddStreamOptions(opts...)
 	}
 }
 
@@ -78,11 +74,7 @@ func WithStreamOptions(opts ...stream.Option) Option {
 // Values less than 1 use DefaultBufferSize.
 func WithBufferSize(n int) Option {
 	return func(o *options) {
-		if n >= 1 {
-			o.bufferSize = n
-		} else {
-			o.bufferSize = DefaultBufferSize
-		}
+		o.SetBufferSize(n, DefaultBufferSize)
 	}
 }
 
@@ -122,7 +114,7 @@ func NewReader(r io.Reader, opts ...Option) *Reader {
 
 func newReader(r io.Reader, o options) *Reader {
 	return &Reader{
-		br:       bufio.NewReaderSize(r, o.bufferSize),
+		br:       bufio.NewReaderSize(r, o.BufferSize),
 		intern:   textstream.NewInterner(o.internCapacity),
 		skipTags: o.skipTags,
 	}
@@ -143,7 +135,7 @@ func (r *Reader) PopN(ctx context.Context, items []T) (int, bool, error) {
 		return 0, true, err
 	}
 	if len(items) == 0 {
-		return 0, true, errors.New("paf: PopN called with empty items slice")
+		return 0, true, streamutil.ErrEmptyItems
 	}
 	if r.eof {
 		return 0, true, nil
@@ -175,17 +167,11 @@ func (r *Reader) PopN(ctx context.Context, items []T) (int, bool, error) {
 	return n, false, nil
 }
 
-func streamOptions(o options) []stream.Option {
-	streamOpts := make([]stream.Option, 0, 1+len(o.streamOpts))
-	streamOpts = append(streamOpts, stream.WithBatchSize(o.batchSize))
-	return append(streamOpts, o.streamOpts...)
-}
-
 // NewScanner returns a [stream.Scanner] that streams parsed PAF records from r.
 // Callers must call Close on the returned Scanner when done.
 func NewScanner(r io.Reader, opts ...Option) *stream.Scanner[T] {
 	o := resolveOptions(opts)
-	return stream.NewScanner(newReader(r, o).PopN, streamOptions(o)...)
+	return stream.NewScanner(newReader(r, o).PopN, o.StreamOptions()...)
 }
 
 // Iter returns an iterator over the PAF records read from r. If an error
@@ -194,5 +180,5 @@ func NewScanner(r io.Reader, opts ...Option) *stream.Scanner[T] {
 // from wherever the previous range stopped rather than restarting.
 func Iter(ctx context.Context, r io.Reader, opts ...Option) iter.Seq2[T, error] {
 	o := resolveOptions(opts)
-	return stream.Iter(ctx, newReader(r, o).PopN, streamOptions(o)...)
+	return stream.Iter(ctx, newReader(r, o).PopN, o.StreamOptions()...)
 }

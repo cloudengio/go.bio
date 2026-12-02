@@ -7,12 +7,12 @@ package ani
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"iter"
 
 	"cloudeng.io/algo/container/stream"
+	"cloudeng.io/bio/formats/internal/streamutil"
 	"cloudeng.io/bio/formats/internal/textstream"
 )
 
@@ -28,19 +28,19 @@ const (
 )
 
 type options struct {
+	streamutil.ReaderOptions
 	format         Format
-	batchSize      int
-	bufferSize     int
 	internCapacity int
 	rawRecords     bool
-	streamOpts     []stream.Option
 }
 
 func defaultOptions() options {
 	return options{
-		format:         FormatAuto,
-		batchSize:      DefaultBatchSize,
-		bufferSize:     DefaultBufferSize,
+		format: FormatAuto,
+		ReaderOptions: streamutil.ReaderOptions{
+			BatchSize:  DefaultBatchSize,
+			BufferSize: DefaultBufferSize,
+		},
 		internCapacity: DefaultInternCapacity,
 	}
 }
@@ -70,11 +70,7 @@ func WithFormat(f Format) Option {
 // Values less than 1 use DefaultBatchSize.
 func WithBatchSize(n int) Option {
 	return func(o *options) {
-		if n >= 1 {
-			o.batchSize = n
-		} else {
-			o.batchSize = DefaultBatchSize
-		}
+		o.SetBatchSize(n, DefaultBatchSize)
 	}
 }
 
@@ -82,7 +78,7 @@ func WithBatchSize(n int) Option {
 // Zero disables prefetching.
 func WithPrefetch(n int) Option {
 	return func(o *options) {
-		o.streamOpts = append(o.streamOpts, stream.WithPrefetch(n))
+		o.AddStreamOptions(stream.WithPrefetch(n))
 	}
 }
 
@@ -90,7 +86,7 @@ func WithPrefetch(n int) Option {
 // stream.Scanner or stream.Iter.
 func WithStreamOptions(opts ...stream.Option) Option {
 	return func(o *options) {
-		o.streamOpts = append(o.streamOpts, opts...)
+		o.AddStreamOptions(opts...)
 	}
 }
 
@@ -98,11 +94,7 @@ func WithStreamOptions(opts ...stream.Option) Option {
 // Values less than 1 use DefaultBufferSize.
 func WithBufferSize(n int) Option {
 	return func(o *options) {
-		if n >= 1 {
-			o.bufferSize = n
-		} else {
-			o.bufferSize = DefaultBufferSize
-		}
+		o.SetBufferSize(n, DefaultBufferSize)
 	}
 }
 
@@ -143,7 +135,7 @@ type Reader struct {
 func NewReader(r io.Reader, opts ...Option) *Reader {
 	o := resolveOptions(opts)
 	return &Reader{
-		br:     bufio.NewReaderSize(r, o.bufferSize),
+		br:     bufio.NewReaderSize(r, o.BufferSize),
 		opts:   o,
 		parser: newLineParser(o.format, textstream.NewInterner(o.internCapacity)),
 	}
@@ -171,7 +163,7 @@ func (r *Reader) PopN(ctx context.Context, items []T) (int, bool, error) {
 		return 0, true, err
 	}
 	if len(items) == 0 {
-		return 0, true, errors.New("ani: PopN called with empty items slice")
+		return 0, true, streamutil.ErrEmptyItems
 	}
 	if r.eof {
 		return 0, true, nil
@@ -259,22 +251,16 @@ func (r *Reader) readCSVContinuation(first []byte, eof bool) ([]byte, bool, erro
 	return r.recBuf, eof, nil
 }
 
-func streamOptions(o options) []stream.Option {
-	streamOpts := make([]stream.Option, 0, 1+len(o.streamOpts))
-	streamOpts = append(streamOpts, stream.WithBatchSize(o.batchSize))
-	return append(streamOpts, o.streamOpts...)
-}
-
 // Scanner returns a [stream.Scanner] that streams the records read by r,
 // configured with the batch size and stream options r was created with.
 // Callers must call Close on the returned Scanner when done.
 func (r *Reader) Scanner() *stream.Scanner[T] {
-	return stream.NewScanner(r.PopN, streamOptions(r.opts)...)
+	return stream.NewScanner(r.PopN, r.opts.StreamOptions()...)
 }
 
 // Iter returns a single-use iterator over the records read by r; see [Iter].
 func (r *Reader) Iter(ctx context.Context) iter.Seq2[T, error] {
-	return stream.Iter(ctx, r.PopN, streamOptions(r.opts)...)
+	return stream.Iter(ctx, r.PopN, r.opts.StreamOptions()...)
 }
 
 // NewScanner returns a [stream.Scanner] that streams parsed ANI records from r.

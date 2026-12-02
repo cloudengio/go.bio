@@ -338,7 +338,7 @@ String returns a human-readable summary of the statistics.
 
 ### Type StatsOption
 ```go
-type StatsOption func(*statsOptions)
+type StatsOption func(*streamutil.StatsOptions[Option])
 ```
 StatsOption configures [ComputeStats] and [ScanStats].
 
