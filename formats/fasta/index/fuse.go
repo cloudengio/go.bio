@@ -9,7 +9,6 @@ import (
 	"io"
 	"math"
 	"math/bits"
-	"slices"
 )
 
 // binaryFuse16 implements a 16-bit Binary Fuse Filter (Graf & Lemire, 2022)
@@ -137,13 +136,17 @@ func (bf *binaryFuse16) fillFingerprints(stackHash []uint64, stackIdx []uint8) {
 	}
 }
 
+// buildBinaryFuse16 builds a filter containing keys. It takes ownership of
+// keys, which it sorts and deduplicates in place, to avoid copying what may
+// be a very large slice.
 func buildBinaryFuse16(keys []uint64) (*binaryFuse16, error) {
 	if len(keys) == 0 {
 		return &binaryFuse16{}, nil
 	}
-	uniq := slices.Clone(keys)
-	slices.Sort(uniq)
-	uniq = slices.Compact(uniq)
+	uniq := sortUnique(keys)
+	if uint64(len(uniq)) > maxFuseKeys {
+		return nil, fmt.Errorf("fasta/index: %d distinct keys exceeds the binary fuse filter limit of %d", len(uniq), uint64(maxFuseKeys))
+	}
 	size := uint32(len(uniq))
 
 	segLen := fuseSegmentLength(size)
@@ -168,6 +171,9 @@ func buildBinaryFuse16(keys []uint64) (*binaryFuse16, error) {
 		if sc < 4 {
 			sc = 4
 		}
+		if uint64(sc)*uint64(segLen) > math.MaxUint32 {
+			break
+		}
 		bf.segmentCount = sc
 		bf.segmentCountLength = (sc - 2) * segLen
 		arrayLen := sc * segLen
@@ -181,6 +187,10 @@ func buildBinaryFuse16(keys []uint64) (*binaryFuse16, error) {
 	}
 	return nil, fmt.Errorf("fasta/index: binary fuse filter construction failed for %d keys", len(uniq))
 }
+
+// maxFuseKeys is the largest number of distinct keys for which a filter's
+// fingerprint array (about 1.125 entries per key) fits the uint32 geometry.
+const maxFuseKeys = math.MaxUint32 / 9 * 8
 
 func (bf *binaryFuse16) hashes(h uint64) (h0, h1, h2 uint32) {
 	hi, _ := bits.Mul64(h, uint64(bf.segmentCountLength))
@@ -224,7 +234,7 @@ func readBinaryFuse16(r io.Reader) (*binaryFuse16, error) {
 	}
 	if n > 0 {
 		if bf.segmentLength == 0 || bf.segmentLength&(bf.segmentLength-1) != 0 ||
-			bf.segmentCount < 4 || n != uint64(bf.segmentCount)*uint64(bf.segmentLength) {
+			bf.segmentCount < 4 || n > math.MaxUint32 || n != uint64(bf.segmentCount)*uint64(bf.segmentLength) {
 			return nil, fmt.Errorf("fasta/index: invalid binary fuse filter geometry (segLen=%d segCount=%d len=%d)",
 				bf.segmentLength, bf.segmentCount, n)
 		}
@@ -266,27 +276,25 @@ func init() {
 	}
 }
 
+// hashKmers calls emit with the canonical ntHash of each k-mer of seq that
+// consists solely of A, C, G, T or U, in either case and with U treated as T.
+// k-mers containing any other byte, such as N, an IUPAC ambiguity code or a
+// gap, are skipped. Since ntHash treats case, and U and T, alike, and is
+// strand-symmetric, so is the set of hashes emitted.
 func hashKmers(seq []byte, k int, emit func(uint64)) {
-	if k <= 0 || len(seq) < k {
+	if k <= 0 {
 		return
 	}
-	i := 0
-	for i <= len(seq)-k {
-		runEnd := i
-		for runEnd < len(seq) && ntValid[seq[runEnd]] {
-			runEnd++
+	for i := 0; i <= len(seq)-k; {
+		end := i
+		for end < len(seq) && ntValid[seq[end]] {
+			end++
 		}
-		if runEnd-i >= k {
-			rollNTHash(seq[i:runEnd], k, emit)
-			i = runEnd - k + 1
-			continue
+		if end-i >= k {
+			rollNTHash(seq[i:end], k, emit)
 		}
-		// Non-ACGT character within window: hash window canonically and advance by 1.
-		win := seq[i : i+k]
-		var rcStack [256]byte
-		rc := reverseComplementInto(win, &rcStack)
-		emit(min(hashSeq64(win), hashSeq64(rc)))
-		i++
+		// Resume after the invalid byte, since no k-mer can contain it.
+		i = end + 1
 	}
 }
 

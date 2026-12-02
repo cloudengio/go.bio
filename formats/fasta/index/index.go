@@ -11,9 +11,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -31,7 +34,10 @@ const (
 	// along with the sequence ID index.
 	ModeFMIndex Mode = iota
 	// ModeKmer builds a 16-bit Binary Fuse Filter over canonical ntHash k-mers
-	// along with the sequence ID index.
+	// along with the sequence ID index. Only k-mers made up entirely of
+	// A, C, G, T or U (in either case, with U treated as T) are indexed;
+	// k-mers containing N, IUPAC ambiguity codes, gaps or any other byte are
+	// skipped, both when building and when querying.
 	ModeKmer
 	// ModeIDOnly builds only the sequence ID index and metadata table.
 	ModeIDOnly
@@ -127,7 +133,7 @@ func WithSASampleRate(rate int) Option {
 
 // WithUppercase controls whether sequences are uppercased before indexing
 // (default true, enabling case-insensitive lookups across soft-masked FASTA).
-// [ModeKmer] always folds ASCII case for A/C/G/T/U via canonical ntHash.
+// [ModeKmer] is always case-insensitive since it only indexes A/C/G/T/U.
 func WithUppercase(uppercase bool) Option {
 	return func(o *options) { o.uppercase = uppercase }
 }
@@ -178,8 +184,8 @@ func Build(ctx context.Context, r io.Reader, opts ...Option) (*T, error) {
 	}
 
 	var text []byte
-	var kmerKeys []uint64
 	var idKeys []uint64
+	var kmers kmerAccumulator
 
 	err := fastaparse.Stream(ctx, r, o.alpha, o.uppercase, o.bufferSize, func(id, desc string, seq []byte) error {
 		if _, dup := idx.idMap[id]; !dup {
@@ -195,9 +201,7 @@ func Build(ctx context.Context, r io.Reader, opts ...Option) (*T, error) {
 			}
 			text = append(text, seq...)
 		case ModeKmer:
-			hashKmers(seq, o.kmerSize, func(h uint64) {
-				kmerKeys = append(kmerKeys, h)
-			})
+			hashKmers(seq, o.kmerSize, kmers.add)
 		}
 		idx.entries = append(idx.entries, Entry{
 			ID:          id,
@@ -211,10 +215,38 @@ func Build(ctx context.Context, r io.Reader, opts ...Option) (*T, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := idx.finalize(o.saSampleRate, text, idKeys, kmerKeys); err != nil {
+	if err := idx.finalize(o.saSampleRate, text, idKeys, kmers.keys); err != nil {
 		return nil, err
 	}
 	return idx, nil
+}
+
+// kmerCompactThreshold is the minimum number of k-mer hashes accumulated
+// before they are sorted and deduplicated, bounding the memory used by
+// highly repetitive inputs.
+const kmerCompactThreshold = 1 << 26
+
+// kmerAccumulator collects k-mer hashes, periodically removing duplicates.
+type kmerAccumulator struct {
+	keys      []uint64
+	compactAt int
+}
+
+func (a *kmerAccumulator) add(h uint64) {
+	a.keys = append(a.keys, h)
+	if len(a.keys) < max(a.compactAt, kmerCompactThreshold) {
+		return
+	}
+	a.keys = sortUnique(a.keys)
+	// Compact again only once the slice has doubled, so that inputs with
+	// mostly distinct k-mers are not sorted repeatedly.
+	a.compactAt = 2 * len(a.keys)
+}
+
+// sortUnique sorts keys in place and removes duplicates.
+func sortUnique(keys []uint64) []uint64 {
+	slices.Sort(keys)
+	return slices.Compact(keys)
 }
 
 func (t *T) finalize(saRate int, text []byte, idKeys, kmerKeys []uint64) error {
@@ -254,6 +286,15 @@ func (t *T) KmerSize() int {
 		return 0
 	}
 	return t.kmerSize
+}
+
+// SASampleRate returns the suffix-array sample rate of a [ModeFMIndex] index,
+// or 0 if it has none, in which case [T.Locate] and [T.LocateRC] return nil.
+func (t *T) SASampleRate() int {
+	if t == nil || t.fm == nil {
+		return 0
+	}
+	return int(t.fm.saRate)
 }
 
 // NumSeqs returns the number of indexed FASTA records.
@@ -299,18 +340,24 @@ func (t *T) Info(id string) (Entry, bool) {
 	return t.entries[i], true
 }
 
+// normalizeQuery returns seq, uppercased if t was built with uppercasing, or
+// nil if seq is empty or contains a byte that cannot occur in an indexed
+// sequence (anything outside 0x21..0x7e). Rejecting such bytes ensures that
+// a query cannot match across the inter-record separator or the sentinel.
 func (t *T) normalizeQuery(seq []byte, stack *[256]byte) []byte {
-	if !t.uppercase {
-		return seq
+	if len(seq) == 0 {
+		return nil
 	}
 	needsUpper := false
 	for _, b := range seq {
+		if b < 0x21 || b > 0x7e {
+			return nil
+		}
 		if b >= 'a' && b <= 'z' {
 			needsUpper = true
-			break
 		}
 	}
-	if !needsUpper {
+	if !t.uppercase || !needsUpper {
 		return seq
 	}
 	var dst []byte
@@ -329,15 +376,20 @@ func (t *T) normalizeQuery(seq []byte, stack *[256]byte) []byte {
 }
 
 // Contains reports whether seq exists in the index. In [ModeFMIndex], this is
-// exact subsequence existence; in [ModeKmer], it checks whether all k-mers of
-// seq are present in the Binary Fuse Filter. Always returns false in
-// [ModeIDOnly] or for empty queries.
+// exact subsequence existence; in [ModeKmer], it checks whether all of the
+// indexed (A/C/G/T/U-only) k-mers of seq are present in the Binary Fuse
+// Filter. Always returns false in [ModeIDOnly], for empty queries, and for
+// queries containing bytes outside 0x21..0x7e.
 func (t *T) Contains(seq []byte) bool {
-	if t == nil || len(seq) == 0 {
+	if t == nil {
 		return false
 	}
 	var stack [256]byte
 	q := t.normalizeQuery(seq, &stack)
+	return q != nil && t.contains(q)
+}
+
+func (t *T) contains(q []byte) bool {
 	switch t.mode {
 	case ModeFMIndex:
 		return t.fm != nil && t.fm.contains(q)
@@ -361,30 +413,32 @@ func (t *T) Contains(seq []byte) bool {
 
 // ContainsRC reports whether seq or its reverse complement exists in the index.
 func (t *T) ContainsRC(seq []byte) bool {
-	if t == nil || len(seq) == 0 {
-		return false
-	}
-	if t.Contains(seq) {
-		return true
-	}
-	if t.mode == ModeKmer {
-		// ntHash canonical k-mers already represent both strands; if Contains
-		// returned false, reverse complement has the same canonical hashes.
+	if t == nil {
 		return false
 	}
 	var stack [256]byte
 	q := t.normalizeQuery(seq, &stack)
+	if q == nil {
+		return false
+	}
+	if t.contains(q) {
+		return true
+	}
+	if t.mode != ModeFMIndex || t.fm == nil {
+		// Canonical ntHash k-mers already represent both strands.
+		return false
+	}
 	var rcStack [256]byte
-	rc := reverseComplementInto(q, &rcStack)
-	return t.fm != nil && t.fm.contains(rc)
+	return t.fm.contains(reverseComplementInto(q, &rcStack))
 }
 
 // ContainsKmers evaluates k-mer containment of seq against the index, returning
 // the matching k-mer count, total k-mers tested, and whether hits/total >=
-// minFraction. In [ModeFMIndex], k defaults to [DefaultKmerSize] unless k > 0
-// is passed.
+// minFraction. In [ModeKmer], the index's own k-mer size is always used and
+// only A/C/G/T/U-only k-mers are tested. In [ModeFMIndex], k defaults to
+// [DefaultKmerSize] unless k > 0 is passed.
 func (t *T) ContainsKmers(seq []byte, k int, minFraction float64) (hits, total int, ok bool) {
-	if t == nil || len(seq) == 0 {
+	if t == nil {
 		return 0, 0, false
 	}
 	if t.mode == ModeKmer {
@@ -392,11 +446,11 @@ func (t *T) ContainsKmers(seq []byte, k int, minFraction float64) (hits, total i
 	} else if k <= 0 {
 		k = DefaultKmerSize
 	}
-	if len(seq) < k {
-		return 0, 0, false
-	}
 	var stack [256]byte
 	q := t.normalizeQuery(seq, &stack)
+	if len(q) < k {
+		return 0, 0, false
+	}
 	switch t.mode {
 	case ModeKmer:
 		if t.kmers == nil {
@@ -432,11 +486,14 @@ func (t *T) ContainsKmers(seq []byte, k int, minFraction float64) (hits, total i
 // Count returns the exact number of occurrences of seq in [ModeFMIndex] (or
 // 0/1 in [ModeKmer]).
 func (t *T) Count(seq []byte) int64 {
-	if t == nil || len(seq) == 0 {
+	if t == nil {
 		return 0
 	}
 	var stack [256]byte
 	q := t.normalizeQuery(seq, &stack)
+	if q == nil {
+		return 0
+	}
 	switch t.mode {
 	case ModeFMIndex:
 		if t.fm == nil {
@@ -444,7 +501,7 @@ func (t *T) Count(seq []byte) int64 {
 		}
 		return t.fm.count(q)
 	case ModeKmer:
-		if t.Contains(q) {
+		if t.contains(q) {
 			return 1
 		}
 		return 0
@@ -456,20 +513,17 @@ func (t *T) Count(seq []byte) int64 {
 // CountRC returns the total occurrences of seq and its reverse complement (avoiding
 // double-counting palindromic sequences).
 func (t *T) CountRC(seq []byte) int64 {
-	if t == nil || len(seq) == 0 {
+	if t == nil {
 		return 0
 	}
-	if t.mode == ModeKmer {
-		if t.Contains(seq) {
-			return 1
-		}
-		return 0
-	}
-	if t.fm == nil {
-		return 0
+	if t.mode != ModeFMIndex {
+		return t.Count(seq)
 	}
 	var stack [256]byte
 	q := t.normalizeQuery(seq, &stack)
+	if q == nil || t.fm == nil {
+		return 0
+	}
 	cnt := t.fm.count(q)
 	var rcStack [256]byte
 	rc := reverseComplementInto(q, &rcStack)
@@ -481,24 +535,31 @@ func (t *T) CountRC(seq []byte) int64 {
 
 // Locate returns up to limit exact hit locations (or all hits if limit <= 0)
 // for seq in [ModeFMIndex]. Returns nil if SA sampling was disabled or mode is
-// not [ModeFMIndex].
+// not [ModeFMIndex]. Note that a short query can occur a very large number of
+// times, so callers should normally pass a limit.
 func (t *T) Locate(seq []byte, limit int) []Match {
-	if t == nil || len(seq) == 0 || t.mode != ModeFMIndex || t.fm == nil {
+	if t == nil || t.mode != ModeFMIndex || t.fm == nil {
 		return nil
 	}
 	var stack [256]byte
 	q := t.normalizeQuery(seq, &stack)
+	if q == nil {
+		return nil
+	}
 	return t.positionsToMatches(t.fm.locate(q, limit), false)
 }
 
-// LocateRC returns up to limit exact hit locations on both forward and reverse
-// complement strands in [ModeFMIndex].
+// LocateRC returns up to limit exact hit locations (or all hits if limit <= 0)
+// on both forward and reverse complement strands in [ModeFMIndex].
 func (t *T) LocateRC(seq []byte, limit int) []Match {
-	if t == nil || len(seq) == 0 || t.mode != ModeFMIndex || t.fm == nil {
+	if t == nil || t.mode != ModeFMIndex || t.fm == nil {
 		return nil
 	}
 	var stack [256]byte
 	q := t.normalizeQuery(seq, &stack)
+	if q == nil {
+		return nil
+	}
 	fwd := t.positionsToMatches(t.fm.locate(q, limit), false)
 	if limit > 0 && len(fwd) >= limit {
 		return fwd
@@ -577,7 +638,11 @@ func reverseComplementInto(seq []byte, stack *[256]byte) []byte {
 	return out
 }
 
-var fileMagic = [8]byte{'F', 'I', 'D', 'X', 1, 0, 0, 0}
+// fileMagic identifies an index file and its format version (the fifth
+// byte). Version 2 added the CRC-32C trailer.
+var fileMagic = [8]byte{'F', 'I', 'D', 'X', 2, 0, 0, 0}
+
+var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 type countingWriter struct {
 	w io.Writer
@@ -590,10 +655,12 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// WriteTo serializes the index in a compact binary format to w.
+// WriteTo serializes the index in a compact binary format to w. The data is
+// followed by a CRC-32C (Castagnoli) checksum of everything before it.
 func (t *T) WriteTo(w io.Writer) (int64, error) {
 	bwBuf := bufio.NewWriterSize(w, 64*1024)
-	cw := &countingWriter{w: bwBuf}
+	crc := crc32.New(crcTable)
+	cw := &countingWriter{w: io.MultiWriter(bwBuf, crc)}
 	bw := &binWriter{w: cw}
 
 	bw.writeBytes(fileMagic[:])
@@ -621,10 +688,15 @@ func (t *T) WriteTo(w io.Writer) (int64, error) {
 	if err := t.writePayload(cw); err != nil {
 		return cw.n, err
 	}
+	// The checksum itself is written directly to the buffer so that it is
+	// not included in the checksum.
+	if err := binary.Write(bwBuf, binary.LittleEndian, crc.Sum32()); err != nil {
+		return cw.n, err
+	}
 	if err := bwBuf.Flush(); err != nil {
 		return cw.n, err
 	}
-	return cw.n, nil
+	return cw.n + 4, nil
 }
 
 func (t *T) writePayload(w io.Writer) error {
@@ -646,17 +718,40 @@ func (t *T) writePayload(w io.Writer) error {
 	return nil
 }
 
-// Read deserializes an index written by [T.WriteTo] from r.
+// ErrChecksum is returned by [Read] when an index's contents do not match
+// its checksum.
+var ErrChecksum = errors.New("fasta/index: index file checksum mismatch")
+
+// Read deserializes an index written by [T.WriteTo] from r. It verifies the
+// index's checksum and structure, returning an error rather than an index
+// that could misbehave when queried.
 func Read(r io.Reader) (*T, error) {
 	buf := bufio.NewReaderSize(r, 64*1024)
-	br := &binReader{r: buf}
+	crc := crc32.New(crcTable)
+	tr := io.TeeReader(buf, crc)
+	t, err := readIndex(tr)
+	if err != nil {
+		return nil, err
+	}
+	var want uint32
+	if err := binary.Read(buf, binary.LittleEndian, &want); err != nil {
+		return nil, fmt.Errorf("fasta/index: reading checksum: %w", err)
+	}
+	if want != crc.Sum32() {
+		return nil, ErrChecksum
+	}
+	return t, nil
+}
+
+func readIndex(r io.Reader) (*T, error) {
+	br := &binReader{r: r}
 	var magic [8]byte
 	br.readFull(magic[:])
 	if br.err != nil {
 		return nil, br.err
 	}
 	if magic != fileMagic {
-		return nil, errors.New("fasta/index: invalid index file header")
+		return nil, errors.New("fasta/index: invalid index file header or unsupported version")
 	}
 	var modeByte, upper uint8
 	var kmerSize, numEntries uint32
@@ -673,7 +768,7 @@ func Read(r io.Reader) (*T, error) {
 	if Mode(modeByte) > ModeIDOnly {
 		return nil, fmt.Errorf("fasta/index: unsupported mode %d", modeByte)
 	}
-	if Mode(modeByte) == ModeKmer && kmerSize < 1 {
+	if Mode(modeByte) == ModeKmer && (kmerSize < 1 || kmerSize > math.MaxInt32) {
 		return nil, fmt.Errorf("fasta/index: invalid k-mer size %d", kmerSize)
 	}
 
@@ -702,13 +797,36 @@ func Read(r io.Reader) (*T, error) {
 		}
 	}
 	var err error
-	if t.idFilter, err = readBinaryFuse16(buf); err != nil {
+	if t.idFilter, err = readBinaryFuse16(r); err != nil {
 		return nil, err
 	}
-	if err := t.readPayload(buf); err != nil {
+	if err := t.readPayload(r); err != nil {
+		return nil, err
+	}
+	if err := t.validateEntries(); err != nil {
 		return nil, err
 	}
 	return t, nil
+}
+
+// validateEntries checks that, for an FM-index, the entries are in text
+// order and lie within the indexed text, as required by positionsToMatches.
+func (t *T) validateEntries() error {
+	if t.mode != ModeFMIndex {
+		return nil
+	}
+	var textLen, next uint64
+	if t.fm != nil {
+		textLen = t.fm.n
+	}
+	for _, e := range t.entries {
+		end := e.Offset + e.Length
+		if e.Offset < next || end < e.Offset || (e.Length > 0 && end > textLen) {
+			return fmt.Errorf("fasta/index: invalid entry for %q", e.ID)
+		}
+		next = end
+	}
+	return nil
 }
 
 func (t *T) readPayload(r io.Reader) error {
@@ -734,14 +852,15 @@ func (t *T) readPayload(r io.Reader) error {
 	}
 }
 
-// Save writes the index atomically to path.
+// Save writes the index atomically to path. The file is created with mode
+// 0644 and synced to stable storage before being renamed into place.
 func (t *T) Save(path string) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
-	if _, err := t.WriteTo(f); err != nil {
+	if err := t.writeSynced(f); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		return err
@@ -755,6 +874,18 @@ func (t *T) Save(path string) error {
 		return err
 	}
 	return nil
+}
+
+func (t *T) writeSynced(f *os.File) error {
+	// os.CreateTemp uses mode 0600, which is unexpectedly restrictive for a
+	// shared reference index.
+	if err := f.Chmod(0o644); err != nil { // #nosec G302 -- index files are not secret
+		return err
+	}
+	if _, err := t.WriteTo(f); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 // Open reads an index from path.

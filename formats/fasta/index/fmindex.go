@@ -46,7 +46,7 @@ func buildFMIndex(text []byte, saRate int) (*fmIndex, error) {
 	counts := fm.initAlphabet(text)
 	fm.initCTable(counts)
 
-	numBlocks := (len(text) + 63) / 64
+	numBlocks := int(numBlocks(uint64(len(text))))
 	fm.planes = make([]uint64, numBlocks*int(fm.bitsPerSym))
 	if fm.n <= math.MaxUint32 {
 		fm.ck32 = make([]uint32, (numBlocks+1)*int(fm.sigma))
@@ -185,17 +185,7 @@ func (fm *fmIndex) occ(sym int, pos uint64) uint64 {
 	if rem == 0 {
 		return base
 	}
-	mask := (uint64(1) << rem) - 1
-	planeBase := block * int(fm.bitsPerSym)
-	for b := range int(fm.bitsPerSym) {
-		p := fm.planes[planeBase+b]
-		if (sym>>b)&1 != 0 {
-			mask &= p
-		} else {
-			mask &= ^p
-		}
-	}
-	return base + uint64(bits.OnesCount64(mask))
+	return base + fm.blockCount(block, sym, (uint64(1)<<rem)-1)
 }
 
 func (fm *fmIndex) symAt(pos uint64) int {
@@ -283,9 +273,11 @@ func (fm *fmIndex) locate(pattern []byte, limit int) []uint64 {
 	if limit > 0 && total > limit {
 		total = limit
 	}
-	out := make([]uint64, total)
+	// Grow the result as hits are located rather than allocating for all of
+	// them up front, since a short query may have a very large number.
+	out := make([]uint64, 0, min(total, 4096))
 	for i := range total {
-		out[i] = fm.locatePos(l + uint64(i))
+		out = append(out, fm.locatePos(l+uint64(i)))
 	}
 	return out
 }
@@ -381,8 +373,14 @@ func (fm *fmIndex) validateHeader() error {
 	return nil
 }
 
+// numBlocks returns the number of 64-entry BWT blocks for a text of length
+// n, without the overflow of (n+63)/64 for n near math.MaxUint64.
+func numBlocks(n uint64) uint64 {
+	return n>>6 + (n&63+63)>>6
+}
+
 func (fm *fmIndex) validate() error {
-	numBlocks := (fm.n + 63) / 64
+	numBlocks := numBlocks(fm.n)
 	if uint64(len(fm.planes)) != numBlocks*uint64(fm.bitsPerSym) {
 		return fmt.Errorf("fasta/index: FM-index plane size mismatch")
 	}
@@ -396,10 +394,64 @@ func (fm *fmIndex) validate() error {
 	if gotCK != wantCK {
 		return fmt.Errorf("fasta/index: FM-index checkpoint size mismatch")
 	}
+	if err := fm.validateTables(numBlocks); err != nil {
+		return err
+	}
 	if fm.saRate == 0 {
 		return nil
 	}
 	return fm.validateSamples(numBlocks)
+}
+
+// validateTables checks that the alphabet, C table, rank checkpoints and BWT
+// planes are mutually consistent. Together these ensure that every rank
+// computed by searchRange and locatePos lies within [0, n], so that a
+// damaged index cannot cause an out-of-range access when queried.
+func (fm *fmIndex) validateTables(numBlocks uint64) error {
+	for i := 1; i < len(fm.symToByte); i++ {
+		if fm.symToByte[i] <= fm.symToByte[i-1] {
+			return fmt.Errorf("fasta/index: invalid FM-index alphabet")
+		}
+	}
+	sigma := uint64(fm.sigma)
+	var sum uint64
+	for s := range sigma {
+		if fm.cTable[s] != sum {
+			return fmt.Errorf("fasta/index: invalid FM-index C table")
+		}
+		sum += fm.checkpoint(int(numBlocks*sigma + s))
+	}
+	if sum != fm.n {
+		return fmt.Errorf("fasta/index: FM-index symbol counts do not sum to its length")
+	}
+	for b := range numBlocks {
+		valid := ^uint64(0)
+		if rem := fm.n - b*64; rem < 64 {
+			valid = uint64(1)<<rem - 1
+		}
+		for s := range sigma {
+			got := fm.blockCount(int(b), int(s), valid)
+			if fm.checkpoint(int((b+1)*sigma+s))-fm.checkpoint(int(b*sigma+s)) != got {
+				return fmt.Errorf("fasta/index: FM-index checkpoints do not match its BWT")
+			}
+		}
+	}
+	return nil
+}
+
+// blockCount returns the number of occurrences of sym among the entries of
+// BWT block selected by mask.
+func (fm *fmIndex) blockCount(block, sym int, mask uint64) uint64 {
+	planeBase := block * int(fm.bitsPerSym)
+	for b := range int(fm.bitsPerSym) {
+		p := fm.planes[planeBase+b]
+		if (sym>>b)&1 != 0 {
+			mask &= p
+		} else {
+			mask &= ^p
+		}
+	}
+	return uint64(bits.OnesCount64(mask))
 }
 
 func (fm *fmIndex) validateSamples(numBlocks uint64) error {

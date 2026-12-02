@@ -7,6 +7,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,9 +26,10 @@ type lookupFlags struct {
 	IDs         bool                             `subcmd:"ids,false,treat file/stdin queries as sequence IDs rather than sequences"`
 	RC          bool                             `subcmd:"rc,false,also check reverse complement for DNA sequences"`
 	Count       bool                             `subcmd:"count,false,report occurrence counts"`
-	Locate      bool                             `subcmd:"locate,false,report hit coordinates (ID:offset:strand) in fm mode"`
+	Locate      bool                             `subcmd:"locate,false,'report hit coordinates (ID:offset:strand) for sequence queries; requires an fm index with suffix array samples'"`
+	MaxHits     int                              `subcmd:"max-hits,1000,'maximum number of hit coordinates reported per query with --locate, 0 for unlimited'"`
 	MinKmerFrac float64                          `subcmd:"min-kmer-frac,1.0,'minimum k-mer containment fraction in [0, 1]'"`
-	KmerSize    int                              `subcmd:"k,0,'k-mer size when using --min-kmer-frac < 1.0 in fm mode (default 31)'"`
+	KmerSize    int                              `subcmd:"k,0,'k-mer size when using --min-kmer-frac < 1.0 in fm mode (default 31); kmer indexes always use their own k-mer size'"`
 	Format      flags.Enum[cliutil.OutputFormat] `subcmd:"format,text,output format: text or json"`
 	Output      string                           `subcmd:"output,,output file path (defaults to stdout)"`
 }
@@ -51,6 +53,8 @@ type lookupResult struct {
 	KmerHits  *int             `json:"kmer_hits,omitempty"`
 	KmerTotal *int             `json:"kmer_total,omitempty"`
 	Locations []lookupLocation `json:"locations,omitempty"`
+	// Truncated is set when more than --max-hits locations exist.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 func (c *lookupCommand) run(ctx context.Context, values any, args []string) error {
@@ -61,6 +65,9 @@ func (c *lookupCommand) run(ctx context.Context, values any, args []string) erro
 	if lf.KmerSize < 0 {
 		return fmt.Errorf("--k must be >= 0, got %d", lf.KmerSize)
 	}
+	if lf.MaxHits < 0 {
+		return fmt.Errorf("--max-hits must be >= 0, got %d", lf.MaxHits)
+	}
 
 	queryFiles, err := normalizeQueryFiles(args[1:], lf.Queries, lf.Output)
 	if err != nil {
@@ -69,6 +76,9 @@ func (c *lookupCommand) run(ctx context.Context, values any, args []string) erro
 
 	idx, err := index.Open(args[0])
 	if err != nil {
+		return err
+	}
+	if err := checkLookupIndex(idx, lf, hasSeqQueries(lf, queryFiles)); err != nil {
 		return err
 	}
 
@@ -111,17 +121,68 @@ func normalizeQueryFiles(posArgs []string, flagQueries, outPath string) ([]strin
 	return files, nil
 }
 
+// hasSeqQueries reports whether any sequence (as opposed to ID) queries will
+// be evaluated, mirroring the input selection in streamResults.
+func hasSeqQueries(lf *lookupFlags, queryFiles []string) bool {
+	if len(lf.Seq.Values) > 0 {
+		return true
+	}
+	readsInput := len(queryFiles) > 0 || len(lf.ID.Values) == 0
+	return readsInput && !lf.IDs
+}
+
+// checkLookupIndex reports the flag and index combinations that would
+// otherwise silently produce no results.
+func checkLookupIndex(idx *index.T, lf *lookupFlags, seqQueries bool) error {
+	if !seqQueries {
+		return nil
+	}
+	mode := idx.Mode()
+	if mode == index.ModeIDOnly {
+		return fmt.Errorf("index has no sequence data (it was built with --mode=%s); use --id or --ids for ID queries", mode)
+	}
+	if mode == index.ModeKmer && lf.KmerSize != 0 && lf.KmerSize != idx.KmerSize() {
+		return fmt.Errorf("--k=%d differs from the index's k-mer size of %d", lf.KmerSize, idx.KmerSize())
+	}
+	if lf.Locate && (mode != index.ModeFMIndex || idx.SASampleRate() == 0) {
+		return fmt.Errorf("--locate requires an fm index built with a non-zero --sa-sample-rate")
+	}
+	return nil
+}
+
 func newLookupSink(out io.Writer, format cliutil.OutputFormat) (emit func(lookupResult) error, finish func() error) {
+	bw := bufio.NewWriterSize(out, 64*1024)
 	if format == cliutil.OutputJSON {
-		results := []lookupResult{}
+		// Stream the elements of the JSON array, formatted as
+		// cliutil.WriteJSON would, so that memory use does not grow with
+		// the number of queries.
+		n := 0
 		return func(r lookupResult) error {
-				results = append(results, r)
-				return nil
+				sep := ",\n  "
+				if n == 0 {
+					sep = "[\n  "
+				}
+				n++
+				buf, err := json.MarshalIndent(r, "  ", "  ")
+				if err != nil {
+					return err
+				}
+				if _, err := bw.WriteString(sep); err != nil {
+					return err
+				}
+				_, err = bw.Write(buf)
+				return err
 			}, func() error {
-				return cliutil.WriteJSON(out, results)
+				end := "\n]\n"
+				if n == 0 {
+					end = "[]\n"
+				}
+				if _, err := bw.WriteString(end); err != nil {
+					return err
+				}
+				return bw.Flush()
 			}
 	}
-	bw := bufio.NewWriterSize(out, 64*1024)
 	return func(r lookupResult) error {
 			return writeLookupLine(bw, r)
 		}, func() error {
@@ -243,11 +304,6 @@ func evalIDQuery(idx *index.T, id string, lf *lookupFlags) lookupResult {
 		Kind:  "id",
 		Found: found,
 	}
-	if lf.Locate && found {
-		if entry, ok := idx.Info(id); ok {
-			res.Locations = []lookupLocation{{ID: entry.ID, Offset: 0}}
-		}
-	}
 	if lf.Count {
 		var cnt int64
 		if found {
@@ -293,18 +349,33 @@ func evalSeqQuery(idx *index.T, label string, seq []byte, lf *lookupFlags) looku
 		res.Count = &cnt
 	}
 	if lf.Locate && res.Found {
-		var matches []index.Match
-		if lf.RC {
-			matches = idx.LocateRC(seq, 0)
-		} else {
-			matches = idx.Locate(seq, 0)
-		}
-		res.Locations = make([]lookupLocation, len(matches))
-		for i, m := range matches {
-			res.Locations[i] = lookupLocation(m)
-		}
+		res.Locations, res.Truncated = locateHits(idx, seq, lf)
 	}
 	return res
+}
+
+// locateHits returns up to --max-hits locations of seq, and whether there
+// were more.
+func locateHits(idx *index.T, seq []byte, lf *lookupFlags) ([]lookupLocation, bool) {
+	limit := 0
+	if lf.MaxHits > 0 {
+		limit = lf.MaxHits + 1 // one extra to detect truncation
+	}
+	var matches []index.Match
+	if lf.RC {
+		matches = idx.LocateRC(seq, limit)
+	} else {
+		matches = idx.Locate(seq, limit)
+	}
+	truncated := lf.MaxHits > 0 && len(matches) > lf.MaxHits
+	if truncated {
+		matches = matches[:lf.MaxHits]
+	}
+	locs := make([]lookupLocation, len(matches))
+	for i, m := range matches {
+		locs[i] = lookupLocation{ID: m.ID, Offset: m.Offset, ReverseComplement: m.ReverseComplement}
+	}
+	return locs, truncated
 }
 
 func writeLookupLine(bw *bufio.Writer, r lookupResult) error {
@@ -323,6 +394,11 @@ func writeLookupLine(bw *bufio.Writer, r lookupResult) error {
 	}
 	if len(r.Locations) > 0 {
 		if err := writeLookupLocations(bw, r.Locations); err != nil {
+			return err
+		}
+	}
+	if r.Truncated {
+		if _, err := bw.WriteString("\ttruncated"); err != nil {
 			return err
 		}
 	}

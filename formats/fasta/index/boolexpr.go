@@ -39,7 +39,14 @@ func OpenCached(path string) (*T, error) {
 	if err != nil {
 		abs = path
 	}
-	info, err := os.Stat(abs)
+	// Open the file before taking the cache key from it, so that the key
+	// describes the contents read even if path is replaced concurrently.
+	f, err := os.Open(abs) // #nosec G304 -- user-supplied index path
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +66,7 @@ func OpenCached(path string) (*T, error) {
 	}
 	indexCacheMu.Unlock()
 
-	idx, err := Open(abs)
+	idx, err := Read(f)
 	if err != nil {
 		return nil, err
 	}
@@ -107,11 +114,22 @@ func NewIDOperand[R any](desc string, field func(*R) string) func(name, val stri
 			BaseOperand: filterutil.BaseOperand[R]{
 				Name: name,
 				Val:  val,
-				Doc:  name + "=<index> matches records whose " + desc + " exists in the FASTA index",
+				Doc:  operandDoc(name, desc, ""),
 			},
 			field: field,
 		}
 	}
+}
+
+func operandDoc(name, desc, suffix string) string {
+	return name + "=<index> matches records whose " + desc + " exists in the FASTA index" + suffix
+}
+
+func seqOperandDoc(name, desc string, rc bool) string {
+	if rc {
+		return operandDoc(name, desc, " (including reverse complement)")
+	}
+	return operandDoc(name, desc, "")
 }
 
 // NewIDOperandWithIndex returns a [boolexpr.Operand] bound directly to an
@@ -121,7 +139,7 @@ func NewIDOperandWithIndex[R any](name, desc string, idx *T, field func(*R) stri
 		BaseOperand: filterutil.BaseOperand[R]{
 			Name: name,
 			Val:  "<in-memory>",
-			Doc:  name + "=<index> matches records whose " + desc + " exists in the FASTA index",
+			Doc:  operandDoc(name, desc, ""),
 		},
 		field: field,
 		idx:   idx,
@@ -171,15 +189,11 @@ type seqOperand[R any] struct {
 // index at <index-path> (checking reverse complement as well when rc is true).
 func NewSeqOperand[R any](desc string, field func(*R) []byte, rc bool) func(name, val string) boolexpr.Operand {
 	return func(name, val string) boolexpr.Operand {
-		suffix := ""
-		if rc {
-			suffix = " (including reverse complement)"
-		}
 		return seqOperand[R]{
 			BaseOperand: filterutil.BaseOperand[R]{
 				Name: name,
 				Val:  val,
-				Doc:  name + "=<index> matches records whose " + desc + " exists in the FASTA index" + suffix,
+				Doc:  seqOperandDoc(name, desc, rc),
 			},
 			field: field,
 			rc:    rc,
@@ -194,7 +208,7 @@ func NewSeqOperandWithIndex[R any](name, desc string, idx *T, field func(*R) []b
 		BaseOperand: filterutil.BaseOperand[R]{
 			Name: name,
 			Val:  "<in-memory>",
-			Doc:  name + "=<index> matches records whose " + desc + " exists in the FASTA index",
+			Doc:  seqOperandDoc(name, desc, rc),
 		},
 		field: field,
 		rc:    rc,
@@ -206,6 +220,9 @@ func (op seqOperand[R]) Prepare() (boolexpr.Operand, error) {
 	idx, err := openOperandIndex(op.Name, op.Val, op.idx)
 	if err != nil {
 		return nil, err
+	}
+	if idx.Mode() == ModeIDOnly {
+		return nil, fmt.Errorf("%s: index %s has no sequence data (it was built in %q mode)", op.Name, op.Val, ModeIDOnly)
 	}
 	op.idx = idx
 	return op, nil

@@ -3,10 +3,12 @@
 
 Usage of `fasta`
 
-    filter and compute statistics on FASTA sequence files
+    filter, index, lookup, and compute statistics on FASTA sequence files
 
       filter - filter records in a FASTA file using a boolean expression
        stats - compute summary and contiguity statistics for a FASTA file
+       index - build a sequence and ID index from a FASTA file
+      lookup - check whether query sequences or IDs exist in a FASTA index
     operands - list available filter operands
 
 Command `fasta` provides subcommands to filter and compute statistics on FASTA
