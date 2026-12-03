@@ -1,4 +1,4 @@
-.PHONY: build test pr
+.PHONY: build test pr regression-env regression regression-image
 
 SUBMODULES = $(wildcard */)
 
@@ -29,3 +29,19 @@ all:
 	multimod test
 	multimod lint
 	multimod --config=.multimod.yaml markdown
+
+# Regression tests against reference bioinformatics tools; see
+# regression/doc.go. regression-env creates the conda environment of tools
+# (once), and regression runs the tests against it, failing if any tool is
+# missing or not at its pinned version.
+REGRESSION_PREFIX ?= $(CURDIR)/.bio-regression
+
+regression-env:
+	mamba env create --yes --prefix $(REGRESSION_PREFIX) --file regression/environment.yml
+
+regression:
+	BIO_REGRESSION_PREFIX=$(REGRESSION_PREFIX) \
+		go test -count=1 ./regression/...
+
+regression-image:
+	docker build -f regression/Dockerfile -t bio-regression .
