@@ -1,0 +1,24 @@
+// Copyright 2026 cloudeng llc. All rights reserved.
+// Use of this source code is governed by the Apache-2.0
+// license that can be found in the LICENSE file.
+
+// Package bio provides libraries and command-line tools for parsing,
+// indexing, filtering, and summarizing bioinformatics file formats.
+//
+// Format libraries live under formats/:
+//   - formats/fasta and formats/fasta/index: FASTA streaming parser, statistics,
+//     boolean filtering, and binary FM/k-mer/ID indexes (.fidx).
+//   - formats/paf and formats/paf/ani: PAF alignment parser, statistics,
+//     boolean filtering, and pairwise ANI computation (paf2ani / MUMmer delta-filter).
+//   - formats/ani: parser, normalizer, filter, and statistics for ANI tables
+//     (fastANI, skani, BLAST, MUMmer, Mash, sourmash).
+//   - formats/graphml and formats/graphml/index: streaming GraphML parser, XML
+//     writer, boolean filtering, aggregate topology/cluster statistics, binary
+//     indexes (.gidx), and FASTA index cross-referencing.
+//
+// Command-line tools live under cmd/:
+//   - cmd/fasta: fasta filter, stats, index, lookup, operands
+//   - cmd/paf: paf filter, ani, stats, operands
+//   - cmd/ani: ani filter, stats, operands
+//   - cmd/graphml: graphml index, filter, stats, clusters, members, items, neighbors, operands
+package bio
