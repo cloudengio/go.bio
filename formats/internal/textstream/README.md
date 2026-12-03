@@ -52,6 +52,13 @@ Get returns an interned string equal to b, or allocates string(b). It is
 safe to call on a nil receiver.
 
 
+```go
+func (in *Interner) GetString(s string) string
+```
+GetString returns an interned string equal to s. It is safe to call on a nil
+receiver.
+
+
 
 
 

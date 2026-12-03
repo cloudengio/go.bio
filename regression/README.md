@@ -15,6 +15,9 @@ used bioinformatics tools run on the same data:
     nucmer's, which the delta filter of package formats/paf/ani must keep
     with its mummer scoring.
   - ANI: the native output of fastANI, skani, mash and sourmash.
+  - GraphML: parsed and analyzed independently with python3
+    (xml.etree.ElementTree and scipy.sparse.csgraph) and seqkit for member
+    contig sequence lengths.
 
 The test data is a mix of small fixtures taken from the test suites of
 seqkit and minimap2 (see testdata/README.md) and deterministic synthetic

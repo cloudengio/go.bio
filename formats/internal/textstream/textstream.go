@@ -47,6 +47,21 @@ func (in *Interner) Get(b []byte) string {
 	return s
 }
 
+// GetString returns an interned string equal to s. It is safe to call on a
+// nil receiver.
+func (in *Interner) GetString(s string) string {
+	if in == nil {
+		return s
+	}
+	if existing, ok := in.m[s]; ok {
+		return existing
+	}
+	if len(in.m) < in.cap {
+		in.m[s] = s
+	}
+	return s
+}
+
 // TrimLineEnding strips a trailing \n and optional preceding \r from line.
 func TrimLineEnding(line []byte) []byte {
 	if len(line) > 0 && line[len(line)-1] == '\n' {
