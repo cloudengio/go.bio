@@ -165,6 +165,9 @@ func (r *Reader) PopN(ctx context.Context, items []T) (int, bool, error) {
 	}
 	n, size := 0, 0
 	for n < len(items) {
+		if err := ctx.Err(); err != nil {
+			return n, true, err
+		}
 		if r.eof {
 			if r.hasCur {
 				items[n] = r.takeCur()

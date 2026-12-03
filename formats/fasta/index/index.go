@@ -447,12 +447,24 @@ func (t *T) ContainsRC(seq []byte) bool {
 	return t.fm.contains(reverseComplementInto(q, &rcStack))
 }
 
-// ContainsKmers evaluates k-mer containment of seq against the index, returning
-// the matching k-mer count, total k-mers tested, and whether hits/total >=
-// minFraction. In [ModeKmer], the index's own k-mer size is always used and
-// only A/C/G/T/U-only k-mers are tested. In [ModeFMIndex], k defaults to
+// ContainsKmers evaluates k-mer containment of seq against the index on the
+// forward strand, returning the matching k-mer count, total k-mers tested, and
+// whether hits/total >= minFraction. In [ModeKmer], the index's own k-mer size
+// is always used, only A/C/G/T/U-only k-mers are tested, and both strands are
+// matched via canonical hashing. In [ModeFMIndex], k defaults to
 // [DefaultKmerSize] unless k > 0 is passed.
 func (t *T) ContainsKmers(seq []byte, k int, minFraction float64) (hits, total int, ok bool) {
+	return t.containsKmers(seq, k, minFraction, false)
+}
+
+// ContainsKmersRC behaves like [T.ContainsKmers], except that in
+// [ModeFMIndex] a k-mer counts as a hit if either it or its reverse complement
+// appears in the index.
+func (t *T) ContainsKmersRC(seq []byte, k int, minFraction float64) (hits, total int, ok bool) {
+	return t.containsKmers(seq, k, minFraction, true)
+}
+
+func (t *T) containsKmers(seq []byte, k int, minFraction float64, rc bool) (hits, total int, ok bool) {
 	if t == nil {
 		return 0, 0, false
 	}
@@ -485,7 +497,7 @@ func (t *T) ContainsKmers(seq []byte, k int, minFraction float64) (hits, total i
 		for i := 0; i <= len(q)-k; i++ {
 			total++
 			sub := q[i : i+k]
-			if t.fm.contains(sub) || t.fm.contains(reverseComplementInto(sub, &rcStack)) {
+			if t.fm.contains(sub) || (rc && t.fm.contains(reverseComplementInto(sub, &rcStack))) {
 				hits++
 			}
 		}

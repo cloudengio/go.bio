@@ -104,6 +104,9 @@ type Filter[R any] struct {
 	// AppendRecord appends the output form of rec, without a trailing
 	// newline, to b.
 	AppendRecord func(b []byte, rec *R) []byte
+	// AppendRecordErr, if non-nil, is used in preference to AppendRecord
+	// and may return an error to abort filtering.
+	AppendRecordErr func(b []byte, rec *R) ([]byte, error)
 	// Header, if not nil, is called once, after the first record has been
 	// scanned or the input has been exhausted, and its result is written
 	// before any records.

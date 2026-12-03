@@ -276,11 +276,10 @@ func init() {
 	}
 }
 
-// hashKmers calls emit with the canonical ntHash of each k-mer of seq that
-// consists solely of A, C, G, T or U, in either case and with U treated as T.
-// k-mers containing any other byte, such as N, an IUPAC ambiguity code or a
-// gap, are skipped. Since ntHash treats case, and U and T, alike, and is
-// strand-symmetric, so is the set of hashes emitted.
+// hashKmers calls emit with a strand-canonical 64-bit rolling hash of each
+// k-mer of seq that consists solely of A, C, G, T or U, in either case and with
+// U treated as T. k-mers containing any other byte, such as N, an IUPAC
+// ambiguity code or a gap, are skipped.
 func hashKmers(seq []byte, k int, emit func(uint64)) {
 	if k <= 0 {
 		return
@@ -299,22 +298,30 @@ func hashKmers(seq []byte, k int, emit func(uint64)) {
 }
 
 func rollNTHash(run []byte, k int, emit func(uint64)) {
-	var fh, rh uint64
+	// Polynomial rolling hash over Z/2^64Z with P ≡ 5 (mod 8) avoids the
+	// period-64 XOR cancellation of cyclic-shift ntHash for k >= 65 (e.g.
+	// homopolymers at k=128) while remaining O(1) per k-mer and strand-canonical.
+	const (
+		rollP    uint64 = 0x9e3779b185ebca85
+		rollInvP uint64 = 0x2286eb05579e9e4d // rollP * rollInvP == 1 mod 2^64
+	)
+	var fh, rh, pPowKMinus1 uint64
+	pow := uint64(1)
 	for j := range k {
 		b := run[j]
-		fh = bits.RotateLeft64(fh, 1) ^ ntBaseHash[b]
-		rh ^= bits.RotateLeft64(ntCompHash[b], j&63)
+		fh = fh*rollP + ntBaseHash[b]
+		rh += ntCompHash[b] * pow
+		pPowKMinus1 = pow
+		pow *= rollP
 	}
-	emit(min(fh, rh))
+	emit(min(mix64(fh), mix64(rh)))
 
-	kMod := k & 63
-	kMinus1Mod := (k - 1) & 63
 	for j := k; j < len(run); j++ {
 		outB := run[j-k]
 		inB := run[j]
-		fh = bits.RotateLeft64(fh, 1) ^ bits.RotateLeft64(ntBaseHash[outB], kMod) ^ ntBaseHash[inB]
-		rh = bits.RotateLeft64(rh, 63) ^ bits.RotateLeft64(ntCompHash[outB], 63) ^ bits.RotateLeft64(ntCompHash[inB], kMinus1Mod)
-		emit(min(fh, rh))
+		fh = (fh-ntBaseHash[outB]*pPowKMinus1)*rollP + ntBaseHash[inB]
+		rh = (rh-ntCompHash[outB])*rollInvP + ntCompHash[inB]*pPowKMinus1
+		emit(min(mix64(fh), mix64(rh)))
 	}
 }
 

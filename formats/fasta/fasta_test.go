@@ -79,6 +79,29 @@ func TestFormattingRoundTrip(t *testing.T) {
 	if strings.Count(string(unwrapped), "\n") != 1 {
 		t.Fatalf("expected single sequence line when width=0, got %q", unwrapped)
 	}
+
+	// Sequences accepted under AlphabetAny must error if wrapping would emit a
+	// FASTA control marker ('>', '#', ';') at column 0.
+	for _, tc := range []struct {
+		seq   string
+		width int
+		want  bool
+	}{
+		{"A#B", 1, false},
+		{"A;B", 1, false},
+		{"A>B", 1, false},
+		{"#AB", 0, false},
+		{"A#B", 2, true},
+	} {
+		rec := fasta.T{ID: "a", Seq: []byte(tc.seq)}
+		out, err := rec.AppendWrapped([]byte("prefix:"), tc.width)
+		if (err == nil) != tc.want {
+			t.Errorf("seq=%q width=%d: err=%v, wantOK=%v", tc.seq, tc.width, err, tc.want)
+		}
+		if err != nil && string(out) != "prefix:" {
+			t.Errorf("seq=%q width=%d modified prefix buffer on error: %q", tc.seq, tc.width, out)
+		}
+	}
 }
 
 func TestBaseCounts(t *testing.T) {

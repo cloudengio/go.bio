@@ -274,11 +274,20 @@ and for queries containing bytes outside 0x21..0x7e.
 ```go
 func (t *T) ContainsKmers(seq []byte, k int, minFraction float64) (hits, total int, ok bool)
 ```
-ContainsKmers evaluates k-mer containment of seq against the index,
-returning the matching k-mer count, total k-mers tested, and whether
-hits/total >= minFraction. In [ModeKmer], the index's own k-mer size is
-always used and only A/C/G/T/U-only k-mers are tested. In [ModeFMIndex],
-k defaults to [DefaultKmerSize] unless k > 0 is passed.
+ContainsKmers evaluates k-mer containment of seq against the index on the
+forward strand, returning the matching k-mer count, total k-mers tested,
+and whether hits/total >= minFraction. In [ModeKmer], the index's own
+k-mer size is always used, only A/C/G/T/U-only k-mers are tested, and both
+strands are matched via canonical hashing. In [ModeFMIndex], k defaults to
+[DefaultKmerSize] unless k > 0 is passed.
+
+
+```go
+func (t *T) ContainsKmersRC(seq []byte, k int, minFraction float64) (hits, total int, ok bool)
+```
+ContainsKmersRC behaves like [T.ContainsKmers], except that in [ModeFMIndex]
+a k-mer counts as a hit if either it or its reverse complement appears in
+the index.
 
 
 ```go
