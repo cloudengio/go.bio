@@ -5,139 +5,17 @@
 package ani
 
 import (
-	"cmp"
 	"compress/gzip"
 	"context"
 	"math"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
 	"cloudeng.io/bio/formats/fasta/index"
 	"cloudeng.io/bio/formats/paf"
 )
-
-func filterLISRef(blocks []Block, useQuery bool) []Block {
-	n := len(blocks)
-	if n <= 1 {
-		return slices.Clone(blocks)
-	}
-	sorted := slices.Clone(blocks)
-	slices.SortFunc(sorted, func(a, b Block) int {
-		sa, ea := blockSpan(a, useQuery)
-		sb, eb := blockSpan(b, useQuery)
-		if c := cmp.Compare(sa, sb); c != 0 {
-			return c
-		}
-		return cmp.Compare(eb, ea)
-	})
-	dp := make([]float64, n)
-	prev := make([]int, n)
-	idy := make([]float64, n)
-	starts := make([]int64, n)
-	ends := make([]int64, n)
-	for i, b := range sorted {
-		starts[i], ends[i] = blockSpan(b, useQuery)
-		if b.Alen > 0 {
-			idy[i] = float64(b.Matches) / float64(b.Alen)
-		}
-		dp[i] = float64(b.Matches)
-		prev[i] = -1
-	}
-	bestIdx, bestScore := 0, dp[0]
-	for i := 1; i < n; i++ {
-		si, ei := starts[i], ends[i]
-		scoreI := float64(sorted[i].Matches)
-		for j := range i {
-			ej := ends[j]
-			if ej >= ei {
-				continue
-			}
-			var penalty float64
-			if ej > si {
-				penalty = float64(ej-si) * max(idy[i], idy[j])
-			}
-			if cand := dp[j] + scoreI - penalty; cand > dp[i] {
-				dp[i] = cand
-				prev[i] = j
-			}
-		}
-		if dp[i] > bestScore {
-			bestScore = dp[i]
-			bestIdx = i
-		}
-	}
-	var out []Block
-	for cur := bestIdx; cur != -1; cur = prev[cur] {
-		out = append(out, sorted[cur])
-	}
-	slices.Reverse(out)
-	return out
-}
-
-func lisChainScore(blocks []Block, useQuery bool) float64 {
-	if len(blocks) == 0 {
-		return 0
-	}
-	score := float64(blocks[0].Matches)
-	for i := 1; i < len(blocks); i++ {
-		_, pe := blockSpan(blocks[i-1], useQuery)
-		cs, _ := blockSpan(blocks[i], useQuery)
-		var penalty float64
-		if pe > cs {
-			var ip, ic float64
-			if blocks[i-1].Alen > 0 {
-				ip = float64(blocks[i-1].Matches) / float64(blocks[i-1].Alen)
-			}
-			if blocks[i].Alen > 0 {
-				ic = float64(blocks[i].Matches) / float64(blocks[i].Alen)
-			}
-			penalty = float64(pe-cs) * max(ip, ic)
-		}
-		score += float64(blocks[i].Matches) - penalty
-	}
-	return score
-}
-
-func TestFilterLISMatchesReference(t *testing.T) {
-	rng := rand.New(rand.NewPCG(42, 99)) // #nosec G404 -- deterministic test data
-	for trial := range 500 {
-		n := rng.IntN(40)
-		blocks := make([]Block, n)
-		for i := range n {
-			s := rng.Int64N(200)
-			l := rng.Int64N(80)
-			rs := rng.Int64N(200)
-			rl := rng.Int64N(80)
-			alen := max(l, rl)
-			var matches int64
-			if alen > 0 {
-				matches = rng.Int64N(alen + 1)
-			}
-			blocks[i] = Block{QStart: s, QEnd: s + l, RStart: rs, REnd: rs + rl, Matches: matches, Alen: alen}
-		}
-		for _, useQuery := range []bool{true, false} {
-			got := filterLIS(blocks, useQuery)
-			want := filterLISRef(blocks, useQuery)
-			gs, ws := lisChainScore(got, useQuery), lisChainScore(want, useQuery)
-			if math.Abs(gs-ws) > 1e-9 {
-				t.Fatalf("trial %d useQuery=%v score mismatch: got=%v want=%v\ngot:  %+v\nwant: %+v",
-					trial, useQuery, gs, ws, got, want)
-			}
-			for i := 1; i < len(got); i++ {
-				ps, pe := blockSpan(got[i-1], useQuery)
-				cs, ce := blockSpan(got[i], useQuery)
-				if cs < ps || pe >= ce {
-					t.Fatalf("trial %d useQuery=%v invalid LIS chain order at %d: prev=[%d,%d) cur=[%d,%d)",
-						trial, useQuery, i, ps, pe, cs, ce)
-				}
-			}
-		}
-	}
-}
 
 func TestComputePairwiseANI(t *testing.T) {
 	pafData := "" +

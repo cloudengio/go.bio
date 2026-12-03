@@ -6,12 +6,12 @@ package ani
 
 import (
 	"cmp"
-	"container/heap"
-	"math"
+	"math/rand/v2"
 	"slices"
 )
 
-// Block represents a single alignment interval between a (reference, query) pair.
+// Block represents a single alignment interval between a (reference, query)
+// pair, in PAF's 0-based, half-open coordinates.
 type Block struct {
 	QStart  int64
 	QEnd    int64
@@ -19,25 +19,8 @@ type Block struct {
 	REnd    int64
 	Matches int64
 	Alen    int64
-}
 
-type lisEndItem struct {
-	end int64
-	idx int
-}
-
-type lisEndHeap []lisEndItem
-
-func (h lisEndHeap) Len() int           { return len(h) }
-func (h lisEndHeap) Less(i, j int) bool { return h[i].end < h[j].end }
-func (h lisEndHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *lisEndHeap) Push(x any)        { *h = append(*h, x.(lisEndItem)) }
-func (h *lisEndHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	*h = old[:n-1]
-	return item
+	seq int64 // position of the alignment in its input, for tie-breaking
 }
 
 func blockSpan(b Block, useQuery bool) (int64, int64) {
@@ -47,96 +30,177 @@ func blockSpan(b Block, useQuery bool) (int64, int64) {
 	return b.RStart, b.REnd
 }
 
-// filterLIS implements MUMmer delta-filter's -q (useQuery=true) and -r
-// (useQuery=false) 1-to-1 weighted longest increasing subsequence (LIS) block
-// selection.
-func filterLIS(blocks []Block, useQuery bool) []Block {
-	n := len(blocks)
-	if n <= 1 {
-		return slices.Clone(blocks)
+// diffAligns is MUMmer's DiffAligns: the distance between the facing ends
+// of two alignments, summed over both sequences. A smaller value means a
+// tighter chain, and MUMmer uses it to break ties between equally scored
+// chains. The expression is MUMmer's, in its 1-based, closed coordinates.
+func diffAligns(i, j Block) int64 {
+	axis := func(iLo, iHi, jLo, jHi int64) int64 {
+		if jLo < iLo {
+			return absInt64(jHi - iLo)
+		}
+		return absInt64(iHi - jLo)
 	}
-	sorted := slices.Clone(blocks)
-	slices.SortFunc(sorted, func(a, b Block) int {
-		sa, ea := blockSpan(a, useQuery)
-		sb, eb := blockSpan(b, useQuery)
-		if c := cmp.Compare(sa, sb); c != 0 {
+	return axis(i.RStart+1, i.REnd, j.RStart+1, j.REnd) +
+		axis(i.QStart+1, i.QEnd, j.QStart+1, j.QEnd)
+}
+
+// compareBlocks orders blocks by all of their coordinates, matches and
+// alignment length, and then by their position in the input, so that the
+// order of blocks that differ in any respect does not depend on the input.
+func compareBlocks(a, b Block) int {
+	for _, c := range [...]int{
+		cmp.Compare(a.QStart, b.QStart), cmp.Compare(a.QEnd, b.QEnd),
+		cmp.Compare(a.RStart, b.RStart), cmp.Compare(a.REnd, b.REnd),
+		cmp.Compare(b.Matches, a.Matches), cmp.Compare(a.Alen, b.Alen),
+	} {
+		if c != 0 {
 			return c
 		}
-		return cmp.Compare(eb, ea)
-	})
+	}
+	return cmp.Compare(a.seq, b.seq)
+}
+
+func absInt64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// pairLIS runs one pass of paf2ani's weighted longest increasing
+// subsequence (LIS) over the blocks of a single (reference, query) pair:
+// -q (useQuery) or -r. order gives the indices of the blocks to consider, in
+// the order they are presented, which matters only for TieInput. pairLIS
+// returns the indices of the chain it selects, last block first.
+//
+// The score of a chain is the sum of its blocks' matches, less, for each
+// pair of consecutive blocks that overlap, the overlap times the higher of
+// their identities; a block may not follow one that ends at or after its own
+// end.
+func pairLIS(blocks []Block, order []int, useQuery bool, ties TieBreak, rng *rand.Rand) []int {
+	n := len(order)
+	if n <= 1 {
+		return slices.Clone(order)
+	}
+	s := slices.Clone(order)
+	slices.SortFunc(s, func(a, b int) int { return comparePairBlocks(blocks[a], blocks[b], useQuery, ties) })
 
 	dp := make([]float64, n)
+	diff := make([]int64, n)
 	prev := make([]int, n)
 	idy := make([]float64, n)
-	starts := make([]int64, n)
 	ends := make([]int64, n)
-	for i, b := range sorted {
-		starts[i], ends[i] = blockSpan(b, useQuery)
+	for i, k := range s {
+		b := blocks[k]
+		_, ends[i] = blockSpan(b, useQuery)
 		if b.Alen > 0 {
 			idy[i] = float64(b.Matches) / float64(b.Alen)
 		}
 		dp[i] = float64(b.Matches)
 		prev[i] = -1
 	}
-
-	bestIdx := runLISDP(sorted, starts, ends, idy, dp, prev)
-
-	var out []Block
-	for cur := bestIdx; cur != -1; cur = prev[cur] {
-		out = append(out, sorted[cur])
+	for i := 1; i < n; i++ {
+		si, _ := blockSpan(blocks[s[i]], useQuery)
+		scoreI := float64(blocks[s[i]].Matches)
+		for j := range i {
+			if ends[j] >= ends[i] {
+				continue // contained blocks cannot extend j on this axis
+			}
+			var penalty float64
+			if ends[j] > si {
+				penalty = float64(ends[j]-si) * max(idy[i], idy[j])
+			}
+			cand := dp[j] + scoreI - penalty
+			var d int64
+			if ties != TieInput {
+				d = diff[j] + diffAligns(blocks[s[i]], blocks[s[j]])
+			}
+			if pairBetter(cand, d, dp[i], diff[i], ties) {
+				dp[i], prev[i], diff[i] = cand, j, d
+			}
+		}
 	}
-	slices.Reverse(out)
+
+	var out []int
+	for cur := pairBest(dp, diff, ties, rng); cur != -1; cur = prev[cur] {
+		out = append(out, s[cur])
+	}
 	return out
 }
 
-func runLISDP(blocks []Block, starts, ends []int64, idy, dp []float64, prev []int) int {
-	bestIdx := 0
-	bestScore := dp[0]
-	bestDisjointIdx := -1
-	bestDisjointDP := math.Inf(-1)
+// comparePairBlocks orders blocks by start and then by decreasing end; for
+// TieInput, blocks that are equal in both remain in the order presented
+// (as far as an unstable sort allows), otherwise they are ordered by
+// decreasing matches and then by compareBlocks.
+func comparePairBlocks(a, b Block, useQuery bool, ties TieBreak) int {
+	sa, ea := blockSpan(a, useQuery)
+	sb, eb := blockSpan(b, useQuery)
+	if c := cmp.Compare(sa, sb); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(eb, ea); c != 0 || ties == TieInput {
+		return c
+	}
+	if c := cmp.Compare(b.Matches, a.Matches); c != 0 {
+		return c
+	}
+	return compareBlocks(a, b)
+}
 
-	active := make(lisEndHeap, 0, min(len(blocks), 64))
-	heap.Push(&active, lisEndItem{end: ends[0], idx: 0})
+// pairBetter reports whether a candidate chain of score cand and diff d
+// replaces the current one: paf2ani keeps the first strictly higher score
+// (TieInput); otherwise equal scores are decided by the smaller diff, as
+// MUMmer does.
+func pairBetter(cand float64, d int64, cur float64, curDiff int64, ties TieBreak) bool {
+	if ties == TieInput {
+		return cand > cur
+	}
+	return cand > cur || (cand == cur && d < curDiff)
+}
 
-	for i := 1; i < len(blocks); i++ {
-		si, ei := starts[i], ends[i]
-		scoreI := float64(blocks[i].Matches)
-		// Any predecessor with end < si also satisfies end < si <= ei and has
-		// zero overlap with i and all subsequent blocks (whose start >= si).
-		for len(active) > 0 && active[0].end < si {
-			popped := heap.Pop(&active).(lisEndItem)
-			if dp[popped.idx] > bestDisjointDP {
-				bestDisjointDP = dp[popped.idx]
-				bestDisjointIdx = popped.idx
-			}
-		}
-		if bestDisjointIdx >= 0 {
-			if cand := bestDisjointDP + scoreI; cand > dp[i] {
-				dp[i] = cand
-				prev[i] = bestDisjointIdx
-			}
-		}
-		for _, item := range active {
-			if item.end >= ei {
-				continue
-			}
-			j := item.idx
-			var penalty float64
-			if item.end > si {
-				penalty = float64(item.end-si) * max(idy[i], idy[j])
-			}
-			if cand := dp[j] + scoreI - penalty; cand > dp[i] {
-				dp[i] = cand
-				prev[i] = j
-			}
-		}
-		heap.Push(&active, lisEndItem{end: ei, idx: i})
-		if dp[i] > bestScore {
-			bestScore = dp[i]
-			bestIdx = i
+// pairBest returns the position at which the best chain ends: the first
+// highest scoring one for TieInput; otherwise the highest scoring, then the
+// one with the smallest diff, either the first such or, for TieRandom, one
+// chosen at random.
+func pairBest(dp []float64, diff []int64, ties TieBreak, rng *rand.Rand) int {
+	best := 0
+	for i := 1; i < len(dp); i++ {
+		if dp[i] > dp[best] || (ties != TieInput && dp[i] == dp[best] && diff[i] < diff[best]) {
+			best = i
 		}
 	}
-	return bestIdx
+	if ties != TieRandom {
+		return best
+	}
+	var equal []int
+	for i := range dp {
+		if dp[i] == dp[best] && diff[i] == diff[best] {
+			equal = append(equal, i)
+		}
+	}
+	return equal[rng.IntN(len(equal))]
+}
+
+// pairKept applies paf2ani's delta filter, -q then -r, to the blocks of a
+// single (reference, query) pair and reports which of them are kept.
+func pairKept(blocks []Block, ties TieBreak, rng *rand.Rand) []bool {
+	all := make([]int, len(blocks))
+	for i := range all {
+		all[i] = i
+	}
+	q := pairLIS(blocks, all, true, ties, rng)
+	if ties != TieInput {
+		// The order of the -r pass's input only matters for TieInput.
+		slices.Sort(q)
+	}
+	// For TieInput the -r pass sees the -q chain last block first, as
+	// paf2ani's does, since that order decides its ties.
+	kept := make([]bool, len(blocks))
+	for _, k := range pairLIS(blocks, q, false, ties, rng) {
+		kept[k] = true
+	}
+	return kept
 }
 
 func mergedSpan(blocks []Block, useQuery bool) int64 {

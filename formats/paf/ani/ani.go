@@ -74,10 +74,13 @@ func (r Result) ToANI() bioani.T {
 // Summary reports counts observed while computing pairwise ANI from a PAF
 // stream.
 type Summary struct {
-	Alignments         int64 `json:"alignments"`
-	FilteredOut        int64 `json:"filtered_out"`
-	UnknownSeqs        int64 `json:"unknown_seqs"`
-	CandidatePairs     int64 `json:"candidate_pairs"`
+	Alignments     int64 `json:"alignments"`
+	FilteredOut    int64 `json:"filtered_out"`
+	UnknownSeqs    int64 `json:"unknown_seqs"`
+	CandidatePairs int64 `json:"candidate_pairs"`
+	// PairsDropped counts the pairs none of whose alignments are kept by
+	// the delta filter, which only happens with [ScoringMUMmer].
+	PairsDropped       int64 `json:"pairs_dropped"`
 	SelfDiagonalsAdded int64 `json:"self_diagonals_added"`
 	PairsWritten       int64 `json:"pairs_written"`
 }
@@ -93,6 +96,11 @@ type options struct {
 	seqs          *SeqTable
 	useDivergence bool
 	deltaFilter   bool
+	scoring       Scoring
+	ties          TieBreak
+	seed          uint64
+	maxOverlap    float64
+	epsilon       float64
 	minCoverage   float64
 	minIdentity   float64
 	selfDiagonals bool
@@ -110,6 +118,9 @@ func defaultOptions() options {
 	return options{
 		useDivergence: true,
 		deltaFilter:   true,
+		seed:          1,
+		maxOverlap:    100,
+		epsilon:       -1,
 		selfDiagonals: true,
 		workers:       runtime.NumCPU(),
 		sortResults:   true,
@@ -139,6 +150,40 @@ func WithUseDivergence(use bool) Option {
 // filtering) per (reference, query) pair. Default is true.
 func WithDeltaFilter(apply bool) Option {
 	return func(o *options) { o.deltaFilter = apply }
+}
+
+// WithScoring selects the delta filter's scoring. The default is
+// [ScoringPAF2ANI].
+func WithScoring(s Scoring) Option {
+	return func(o *options) { o.scoring = s }
+}
+
+// WithTieBreak selects how the delta filter breaks ties. The default is
+// [TieOrdered].
+func WithTieBreak(t TieBreak) Option {
+	return func(o *options) { o.ties = t }
+}
+
+// WithSeed sets the seed used to break ties at random with [TieRandom].
+// The default is 1.
+func WithSeed(seed uint64) Option {
+	return func(o *options) { o.seed = seed }
+}
+
+// WithMaxOverlap sets the maximum overlap, as a percentage of the length of
+// either alignment, of consecutive alignments in a chain with
+// [ScoringMUMmer] (delta-filter -o). The default is 100.
+func WithMaxOverlap(percent float64) Option {
+	return func(o *options) { o.maxOverlap = percent }
+}
+
+// WithEpsilon sets the score difference, as a percentage of the best
+// score, within which chains are treated as equivalent with
+// [ScoringMUMmer] (delta-filter -e). A negative value, the default, keeps
+// only one of the chains with the best score; otherwise all of the
+// equivalent chains are kept.
+func WithEpsilon(percent float64) Option {
+	return func(o *options) { o.epsilon = percent }
 }
 
 // WithMinCoverage sets the minimum unique query coverage C in [0, 1] required
@@ -221,6 +266,19 @@ func resolveOptions(opts []Option) (options, error) {
 	if o.minIdentity < 0 || o.minIdentity > 1 {
 		return options{}, fmt.Errorf("paf/ani: min-identity must be in [0, 1], got %v", o.minIdentity)
 	}
+	if o.maxOverlap < 0 || o.maxOverlap > 100 {
+		return options{}, fmt.Errorf("paf/ani: max-overlap must be in [0, 100], got %v", o.maxOverlap)
+	}
+	switch o.scoring {
+	case ScoringPAF2ANI, ScoringMUMmer:
+	default:
+		return options{}, fmt.Errorf("paf/ani: invalid scoring: %v", o.scoring)
+	}
+	switch o.ties {
+	case TieOrdered, TieRandom, TieInput:
+	default:
+		return options{}, fmt.Errorf("paf/ani: invalid tie-break: %v", o.ties)
+	}
 	if o.hasFilterStr && o.filterStr != "" {
 		expr, err := paf.ParseFilter(o.filterStr)
 		if err != nil {
@@ -234,10 +292,13 @@ func resolveOptions(opts []Option) (options, error) {
 	return o, nil
 }
 
+// pairData holds the alignments of one (reference, query) pair, in input
+// order. The first is held inline since most pairs have only one.
 type pairData struct {
 	count uint32
 	first Block
 	extra []Block
+	kept  []bool // which alignments the delta filter keeps; nil if all
 }
 
 func (p *pairData) add(b Block) {
@@ -254,22 +315,46 @@ func (p *pairData) add(b Block) {
 	}
 }
 
-func (p *pairData) compute(applyDeltaFilter bool) (qCov, rCov, totalMatches, totalAlen int64) {
-	if p.count == 0 {
-		return 0, 0, 0, 0
-	}
+func (p *pairData) block(k int) Block {
 	if p.count == 1 {
-		return max(p.first.QEnd-p.first.QStart, 0), max(p.first.REnd-p.first.RStart, 0), p.first.Matches, p.first.Alen
+		return p.first
 	}
-	blocks := p.extra
-	if applyDeltaFilter {
-		blocks = filterLIS(blocks, true)
-		blocks = filterLIS(blocks, false)
-	} else {
-		blocks = slices.Clone(blocks)
+	return p.extra[k]
+}
+
+func (p *pairData) isKept(k int) bool {
+	return p.kept == nil || p.kept[k]
+}
+
+func (p *pairData) drop(k int) {
+	if p.kept == nil {
+		p.kept = make([]bool, p.count)
+		for i := range p.kept {
+			p.kept[i] = true
+		}
+	}
+	p.kept[k] = false
+}
+
+// compute returns the unique query and reference coverage and the total
+// matches and alignment length of the alignments that the delta filter
+// keeps, and false if it keeps none.
+func (p *pairData) compute() (qCov, rCov, totalMatches, totalAlen int64, ok bool) {
+	if p.count == 1 {
+		if !p.isKept(0) {
+			return 0, 0, 0, 0, false
+		}
+		b := p.first
+		return max(b.QEnd-b.QStart, 0), max(b.REnd-b.RStart, 0), b.Matches, b.Alen, true
+	}
+	blocks := make([]Block, 0, p.count)
+	for k, b := range p.extra {
+		if p.isKept(k) {
+			blocks = append(blocks, b)
+		}
 	}
 	if len(blocks) == 0 {
-		return 0, 0, 0, 0
+		return 0, 0, 0, 0, false
 	}
 	for _, b := range blocks {
 		totalMatches += b.Matches
@@ -277,13 +362,28 @@ func (p *pairData) compute(applyDeltaFilter bool) (qCov, rCov, totalMatches, tot
 	}
 	qCov = mergedSpan(blocks, true)
 	rCov = mergedSpan(blocks, false)
-	return qCov, rCov, totalMatches, totalAlen
+	return qCov, rCov, totalMatches, totalAlen, true
 }
 
 func hashPair(refID, qryID uint32) uint32 {
 	key := (uint64(refID) << 32) | uint64(qryID)
 	h := ((key >> 32) ^ key) * 0x517cc1b727220a95
 	return uint32((h ^ (h >> 32)) & (numShards - 1))
+}
+
+// blockFromRecord returns the Block for rec, at position seq in its input.
+// With useDv, the matches are estimated from minimap2's de:f: or dv:f: tag,
+// when present, as round(alen * (1 - divergence)).
+func blockFromRecord(rec paf.T, seq int64, useDv bool) Block {
+	return Block{
+		QStart:  rec.QueryStart,
+		QEnd:    rec.QueryEnd,
+		RStart:  rec.TargetStart,
+		REnd:    rec.TargetEnd,
+		Matches: matchesFromRecord(rec, useDv),
+		Alen:    rec.AlignmentBlockLength,
+		seq:     seq,
+	}
 }
 
 func matchesFromRecord(rec paf.T, useDv bool) int64 {
@@ -318,11 +418,15 @@ func Compute(ctx context.Context, r io.Reader, opts ...Option) ([]Result, Summar
 	if err != nil {
 		return nil, summary, err
 	}
+	if err := applyDeltaFilter(ctx, shards, o); err != nil {
+		return nil, summary, err
+	}
 
-	results, seenSelf, err := evaluateShards(ctx, shards, o)
+	results, seenSelf, dropped, err := evaluateShards(ctx, shards, o)
 	if err != nil {
 		return nil, summary, err
 	}
+	summary.PairsDropped = dropped
 
 	if o.selfDiagonals && o.seqs.explicit {
 		results, summary.SelfDiagonalsAdded = appendSelfDiagonals(results, seenSelf, o)
@@ -376,14 +480,7 @@ func scanAlignments(ctx context.Context, r io.Reader, o options, shards []map[ui
 			summary.UnknownSeqs++
 			continue
 		}
-		if addBlock(shards, refID, qryID, Block{
-			QStart:  rec.QueryStart,
-			QEnd:    rec.QueryEnd,
-			RStart:  rec.TargetStart,
-			REnd:    rec.TargetEnd,
-			Matches: matchesFromRecord(rec, o.useDivergence),
-			Alen:    rec.AlignmentBlockLength,
-		}) {
+		if addBlock(shards, refID, qryID, blockFromRecord(rec, summary.Alignments, o.useDivergence)) {
 			summary.CandidatePairs++
 		}
 		if o.progress != nil && summary.Alignments%o.progressEvery == 0 {
@@ -433,28 +530,45 @@ func addBlock(shards []map[uint64]*pairData, refID, qryID uint32, blk Block) boo
 	return !exists
 }
 
-func evaluateShards(ctx context.Context, shards []map[uint64]*pairData, o options) ([]Result, []bool, error) {
+func evaluateShards(ctx context.Context, shards []map[uint64]*pairData, o options) ([]Result, []bool, int64, error) {
 	workers := min(max(o.workers, 1), len(shards))
-	perWorker := make([][]Result, workers)
-	perWorkerSelf := make([][]uint32, workers)
+	perWorker := make([]shardResults, workers)
 	var nextShard atomic.Uint32
 
 	var wg sync.WaitGroup
 	for w := range workers {
 		wg.Go(func() {
-			perWorker[w], perWorkerSelf[w] = evaluateShardWorker(ctx, shards, &nextShard, o)
+			perWorker[w] = evaluateShardWorker(ctx, shards, &nextShard, o)
 		})
 	}
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
-	return mergeWorkerResults(o.seqs.Len(), perWorker, perWorkerSelf), buildSeenSelf(o.seqs.Len(), perWorkerSelf), nil
+	total, dropped := 0, int64(0)
+	for _, w := range perWorker {
+		total += len(w.results)
+		dropped += w.dropped
+	}
+	results := make([]Result, 0, total)
+	seenSelf := make([]bool, o.seqs.Len())
+	for _, w := range perWorker {
+		results = append(results, w.results...)
+		for _, id := range w.selfIDs {
+			seenSelf[id] = true
+		}
+	}
+	return results, seenSelf, dropped, nil
 }
 
-func evaluateShardWorker(ctx context.Context, shards []map[uint64]*pairData, nextShard *atomic.Uint32, o options) ([]Result, []uint32) {
-	var local []Result
-	var selfIDs []uint32
+type shardResults struct {
+	results []Result
+	selfIDs []uint32
+	dropped int64
+}
+
+func evaluateShardWorker(ctx context.Context, shards []map[uint64]*pairData, nextShard *atomic.Uint32, o options) shardResults {
+	var sr shardResults
 	for ctx.Err() == nil {
 		idx := int(nextShard.Add(1) - 1)
 		if idx >= len(shards) {
@@ -464,42 +578,30 @@ func evaluateShardWorker(ctx context.Context, shards []map[uint64]*pairData, nex
 			refID := uint32(key >> 32)
 			qryID := uint32(key)
 			if refID == qryID {
-				selfIDs = append(selfIDs, refID)
+				sr.selfIDs = append(sr.selfIDs, refID)
 			}
-			if res, ok := computePairResult(o, refID, qryID, data); ok {
-				local = append(local, res)
+			res, ok, dropped := computePairResult(o, refID, qryID, data)
+			if ok {
+				sr.results = append(sr.results, res)
+			}
+			if dropped {
+				sr.dropped++
 			}
 		}
 	}
-	return local, selfIDs
+	return sr
 }
 
-func mergeWorkerResults(_ int, perWorker [][]Result, _ [][]uint32) []Result {
-	total := 0
-	for _, s := range perWorker {
-		total += len(s)
-	}
-	results := make([]Result, 0, total)
-	for _, s := range perWorker {
-		results = append(results, s...)
-	}
-	return results
-}
-
-func buildSeenSelf(numSeqs int, perWorkerSelf [][]uint32) []bool {
-	seenSelf := make([]bool, numSeqs)
-	for _, ids := range perWorkerSelf {
-		for _, id := range ids {
-			seenSelf[id] = true
-		}
-	}
-	return seenSelf
-}
-
-func computePairResult(o options, refID, qryID uint32, data *pairData) (Result, bool) {
+// computePairResult returns the result for a pair, if it passes the
+// minimum coverage and identity, and reports whether the delta filter
+// dropped all of its alignments.
+func computePairResult(o options, refID, qryID uint32, data *pairData) (res Result, ok, dropped bool) {
 	qLen := max(o.seqs.lengths[qryID], 1)
 	rLen := max(o.seqs.lengths[refID], 1)
-	qCov, rCov, totMatches, totAlen := data.compute(o.deltaFilter)
+	qCov, rCov, totMatches, totAlen, haveKept := data.compute()
+	if !haveKept {
+		return Result{}, false, true
+	}
 
 	c := min(float64(qCov)/float64(qLen), 1.0)
 	rc := min(float64(rCov)/float64(rLen), 1.0)
@@ -508,7 +610,7 @@ func computePairResult(o options, refID, qryID uint32, data *pairData) (Result, 
 		iLocal = min(float64(totMatches)/float64(totAlen), 1.0)
 	}
 	if c < o.minCoverage || iLocal < o.minIdentity {
-		return Result{}, false
+		return Result{}, false, false
 	}
 	return Result{
 		Reference:       o.seqs.names[refID],
@@ -521,14 +623,11 @@ func computePairResult(o options, refID, qryID uint32, data *pairData) (Result, 
 		QueryLength:     o.seqs.lengths[qryID],
 		RefLength:       o.seqs.lengths[refID],
 		RefCoverage:     rc,
-	}, true
+	}, true, false
 }
 
 func appendSelfDiagonals(results []Result, seenSelf []bool, o options) ([]Result, int64) {
 	var added int64
-	if o.minCoverage > 1.0 || o.minIdentity > 1.0 {
-		return results, 0
-	}
 	for id, seen := range seenSelf {
 		if seen {
 			continue
