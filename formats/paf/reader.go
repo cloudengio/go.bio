@@ -31,6 +31,8 @@ type options struct {
 	streamutil.ReaderOptions
 	internCapacity int
 	skipTags       bool
+	filterTags     bool
+	tagKeys        [][2]byte
 }
 
 func defaultOptions() options {
@@ -86,6 +88,21 @@ func WithSkipTags(skip bool) Option {
 	}
 }
 
+// WithTagKeys restricts retained optional SAM-style tags to the specified
+// 2-character tag keys (e.g. "de", "dv"), avoiding allocations for unretained
+// tags on large PAF files. Calling WithTagKeys with no keys discards all tags.
+func WithTagKeys(keys ...string) Option {
+	return func(o *options) {
+		o.filterTags = true
+		o.tagKeys = o.tagKeys[:0]
+		for _, k := range keys {
+			if len(k) == 2 {
+				o.tagKeys = append(o.tagKeys, [2]byte{k[0], k[1]})
+			}
+		}
+	}
+}
+
 // WithInternCapacity sets the maximum number of distinct sequence names and
 // tag keys retained in the Reader's string interning table. Zero disables
 // interning.
@@ -99,12 +116,14 @@ func WithInternCapacity(n int) Option {
 // for [cloudeng.io/algo/container/stream]. A Reader is not safe for concurrent
 // use.
 type Reader struct {
-	br       *bufio.Reader
-	lineBuf  []byte
-	intern   *textstream.Interner
-	skipTags bool
-	lineNum  int
-	eof      bool
+	br         *bufio.Reader
+	lineBuf    []byte
+	intern     *textstream.Interner
+	skipTags   bool
+	filterTags bool
+	tagKeys    [][2]byte
+	lineNum    int
+	eof        bool
 }
 
 // NewReader returns a new Reader that reads PAF records from r.
@@ -114,9 +133,11 @@ func NewReader(r io.Reader, opts ...Option) *Reader {
 
 func newReader(r io.Reader, o options) *Reader {
 	return &Reader{
-		br:       bufio.NewReaderSize(r, o.BufferSize),
-		intern:   textstream.NewInterner(o.internCapacity),
-		skipTags: o.skipTags,
+		br:         bufio.NewReaderSize(r, o.BufferSize),
+		intern:     textstream.NewInterner(o.internCapacity),
+		skipTags:   o.skipTags,
+		filterTags: o.filterTags,
+		tagKeys:    o.tagKeys,
 	}
 }
 
@@ -142,6 +163,9 @@ func (r *Reader) PopN(ctx context.Context, items []T) (int, bool, error) {
 	}
 	n := 0
 	for n < len(items) {
+		if err := ctx.Err(); err != nil {
+			return n, true, err
+		}
 		line, eof, err := textstream.ReadLine(r.br, &r.lineBuf, &r.lineNum)
 		if err != nil {
 			return n, true, err
@@ -153,7 +177,7 @@ func (r *Reader) PopN(ctx context.Context, items []T) (int, bool, error) {
 			}
 			continue
 		}
-		rec, err := parseLine(line, r.intern, r.skipTags)
+		rec, err := parseLine(line, r.intern, r.skipTags, r.filterTags, r.tagKeys)
 		if err != nil {
 			return n, true, fmt.Errorf("paf: line %d: %w", r.lineNum, err)
 		}

@@ -312,6 +312,13 @@ CountRC returns the total occurrences of seq and its reverse complement
 
 
 ```go
+func (t *T) Entries() iter.Seq[Entry]
+```
+Entries returns an iterator over all indexed sequence entries in input
+order.
+
+
+```go
 func (t *T) HasID(id string) bool
 ```
 HasID reports whether id is present in the indexed FASTA dataset.

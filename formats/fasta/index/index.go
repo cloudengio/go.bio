@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"iter"
 	"math"
 	"os"
 	"path/filepath"
@@ -311,6 +312,20 @@ func (t *T) TotalBases() int64 {
 		return 0
 	}
 	return int64(t.totalBases)
+}
+
+// Entries returns an iterator over all indexed sequence entries in input order.
+func (t *T) Entries() iter.Seq[Entry] {
+	return func(yield func(Entry) bool) {
+		if t == nil {
+			return
+		}
+		for _, e := range t.entries {
+			if !yield(e) {
+				return
+			}
+		}
+	}
 }
 
 // HasID reports whether id is present in the indexed FASTA dataset.

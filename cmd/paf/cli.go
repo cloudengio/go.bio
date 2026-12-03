@@ -11,10 +11,14 @@ import (
 )
 
 const cmdSpecYAML = `name: paf
-summary: filter and compute statistics on PAF alignment files
+summary: filter, compute ANI, and compute statistics on PAF alignment files
 commands:
   - name: filter
     summary: filter records in a PAF file using a boolean expression
+    arguments:
+      - "[file] - PAF file to read (supports .gz; defaults to stdin)"
+  - name: ani
+    summary: compute pairwise ANI and coverage from a PAF alignment file
     arguments:
       - "[file] - PAF file to read (supports .gz; defaults to stdin)"
   - name: stats
@@ -32,6 +36,9 @@ func createCLI(in io.Reader, out, errOut io.Writer) *subcmd.CommandSetYAML {
 	fcmd := &filterCommand{in: in, out: out}
 	cli.Set("filter").MustRunner(fcmd.run, &filterFlags{})
 	cli.Set("operands").MustRunner(fcmd.listOperands, &struct{}{})
+
+	acmd := &aniCommand{in: in, out: out}
+	cli.Set("ani").MustRunner(acmd.run, &aniFlags{})
 
 	scmd := &statsCommand{in: in, out: out}
 	cli.Set("stats").MustRunner(scmd.run, &statsFlags{})

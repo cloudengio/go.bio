@@ -74,7 +74,11 @@ var toolSpecs = map[string]toolSpec{
 	"skani":       {"skani", []string{"--version"}, versionRE},
 	"mash":        {"mash", []string{"--version"}, versionRE},
 	"sourmash":    {"sourmash", []string{"--version"}, versionRE},
-	"awk":         {},
+	"nucmer":      {"mummer4", []string{"--version"}, versionRE},
+	// delta-filter has no version option; it is part of mummer4, whose
+	// version is checked by nucmer's entry, so tests require both.
+	"delta-filter": {},
+	"awk":          {},
 }
 
 // pinnedVersions returns the package versions pinned in environment.yml.

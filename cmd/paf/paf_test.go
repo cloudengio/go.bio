@@ -16,7 +16,9 @@ import (
 	"testing"
 
 	"cloudeng.io/bio/cmd/internal/cliutil"
+	"cloudeng.io/bio/formats/ani"
 	"cloudeng.io/bio/formats/fasta/index"
+	pafani "cloudeng.io/bio/formats/paf/ani"
 )
 
 const testPAFData = "" +
@@ -317,5 +319,112 @@ func TestFilterCLIWithFASTAIndex(t *testing.T) {
 	}
 	if strings.TrimSpace(out.String()) != "2" {
 		t.Fatalf("got count %q, want 2", out.String())
+	}
+}
+
+func TestANICLI(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	pafPath := writeTestFile(t, dir, "align.paf.gz",
+		"q1\t100\t0\t80\t+\tr1\t200\t0\t80\t72\t80\t60\tdv:f:0.05\n"+
+			"q2\t100\t0\t50\t+\tr1\t200\t100\t150\t40\t50\t60\n", true)
+
+	// Default TSV without --fasta: lengths come from PAF, no fabricated self-diagonals.
+	var out, errOut bytes.Buffer
+	if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "paf", "ani", pafPath); err != nil {
+		t.Fatalf("paf ani failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	if len(lines) != 3 || lines[0] != "reference\tquery\tC\tI_local\tI_global" {
+		t.Fatalf("unexpected header/lines: %q", out.String())
+	}
+	if lines[1] != "r1\tq1\t0.800000\t0.950000\t0.760000" {
+		t.Fatalf("unexpected row 1: %q", lines[1])
+	}
+
+	// With --fasta (.fidx): unknown sequence q2 is dropped and missing self-diagonals added.
+	idx, err := index.Build(ctx, strings.NewReader(">r1\n"+strings.Repeat("A", 200)+"\n>q1\n"+strings.Repeat("A", 100)+"\n"), index.WithMode(index.ModeIDOnly))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fidxPath := filepath.Join(dir, "seqs.fidx")
+	if err := idx.Save(fidxPath); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "paf", "ani", "--fasta="+fidxPath, "--threads=2", "--use-dv=false", pafPath); err != nil {
+		t.Fatalf("paf ani --fasta failed: %v", err)
+	}
+	// Expect q1->q1 (1.0), r1->q1 (I_local=72/80=0.90 without use-dv), r1->r1 (1.0).
+	got := out.String()
+	for _, want := range []string{
+		"q1\tq1\t1.000000\t1.000000\t1.000000",
+		"r1\tq1\t0.800000\t0.900000\t0.720000",
+		"r1\tr1\t1.000000\t1.000000\t1.000000",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "q2") {
+		t.Fatalf("unexpected unknown sequence q2 in:\n%s", got)
+	}
+}
+
+func TestANICLIFormatsAndErrors(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	inPAF := "q1\t100\t0\t100\t+\tr1\t200\t0\t100\t95\t100\t60\n"
+
+	// --format=ani emits normalized records parseable by formats/ani.
+	var out, errOut bytes.Buffer
+	if err := createCLI(strings.NewReader(inPAF), &out, &errOut).DispatchWithArgs(ctx, "paf", "ani", "--format=ani"); err != nil {
+		t.Fatalf("paf ani --format=ani failed: %v", err)
+	}
+	sc := ani.NewScanner(strings.NewReader(out.String()), ani.WithFormat(ani.FormatMUMmer))
+	defer func() { _ = sc.Close() }()
+	if !sc.Scan(ctx) {
+		t.Fatalf("expected ani record, err=%v (raw=%q)", sc.Err(), out.String())
+	}
+	rec := sc.Data()
+	if rec.Query != "q1" || rec.Reference != "r1" || rec.ANI != 95.0 {
+		t.Fatalf("unexpected parsed ani record: %+v", rec)
+	}
+
+	// --format=json output to file.
+	jsonPath := filepath.Join(dir, "out.json")
+	out.Reset()
+	if err := createCLI(strings.NewReader(inPAF), &out, &errOut).DispatchWithArgs(ctx, "paf", "ani", "--format=json", "--output="+jsonPath); err != nil {
+		t.Fatalf("paf ani --format=json failed: %v", err)
+	}
+	data, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed []pafani.Result
+	if err := json.Unmarshal(data, &parsed); err != nil || len(parsed) != 1 || parsed[0].IdentityLocal != 0.95 {
+		t.Fatalf("unexpected JSON output: err=%v data=%s", err, data)
+	}
+
+	// MUMmer scoring + ordered ties flags.
+	out.Reset()
+	if err := createCLI(strings.NewReader(inPAF), &out, &errOut).DispatchWithArgs(ctx, "paf", "ani", "--scoring=mummer", "--ties=ordered"); err != nil {
+		t.Fatalf("paf ani --scoring=mummer --ties=ordered failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "r1\tq1\t1.000000\t0.950000\t0.950000") {
+		t.Fatalf("unexpected mummer TSV output: %q", out.String())
+	}
+
+	// Error cases: negative threads, invalid thresholds, output == fasta.
+	faPath := writeTestFile(t, dir, "s.fa", ">q1\nACGT\n", false)
+	for _, args := range [][]string{
+		{"ani", "--threads=-1"},
+		{"ani", "--min-coverage=2"},
+		{"ani", "--min-coverage=NaN"},
+		{"ani", "--fasta=" + faPath, "--output=" + faPath},
+	} {
+		if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "paf", args...); err == nil {
+			t.Errorf("%v: expected an error", args)
+		}
 	}
 }
