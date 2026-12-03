@@ -1,0 +1,3 @@
+{{godoc}}
+
+{{include "COOKBOOK.md"}}
