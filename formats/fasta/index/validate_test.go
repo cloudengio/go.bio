@@ -208,7 +208,7 @@ func TestKmerStrandSymmetry(t *testing.T) {
 		for i := range seq {
 			seq[i] = alphabet[rng.IntN(len(alphabet))]
 		}
-		k := 1 + rng.IntN(12)
+		k := 1 + rng.IntN(135)
 		var fwd, rev []uint64
 		hashKmers(seq, k, func(h uint64) { fwd = append(fwd, h) })
 		hashKmers(ReverseComplement(seq), k, func(h uint64) { rev = append(rev, h) })
@@ -319,5 +319,55 @@ func TestSeqOperandRejectsIDOnlyIndex(t *testing.T) {
 	}
 	if doc := NewSeqOperandWithIndex[rec]("s", "seq", idx, nil, true).Document(); !strings.Contains(doc, "reverse complement") {
 		t.Fatalf("doc: %q", doc)
+	}
+}
+
+func TestKmer128HomopolymersAndLargeK(t *testing.T) {
+	polyA := strings.Repeat("A", 128)
+	idx := buildFM(t, ">polyA\n"+polyA+"\n", WithMode(ModeKmer), WithKmerSize(128))
+	if !idx.Contains([]byte(polyA)) || !idx.ContainsRC([]byte(strings.Repeat("T", 128))) {
+		t.Fatal("expected 128-bp polyA/polyT match")
+	}
+	for _, base := range []string{"C", "G"} {
+		q := []byte(strings.Repeat(base, 128))
+		if idx.Contains(q) || idx.ContainsRC(q) {
+			t.Fatalf("128-bp poly%s unexpectedly collided with polyA", base)
+		}
+	}
+	// Larger k (>128) and arbitrary mixed sequence.
+	seq := strings.Repeat("ACGT", 40) // 160 bp
+	idx140 := buildFM(t, ">long\n"+seq+"\n", WithMode(ModeKmer), WithKmerSize(140))
+	if !idx140.Contains([]byte(seq[:140])) || !idx140.ContainsRC(ReverseComplement([]byte(seq[:140]))) {
+		t.Fatal("expected 140-mer match")
+	}
+	if idx140.Contains([]byte(strings.Repeat("A", 140))) {
+		t.Fatal("unexpected match for 140-bp polyA")
+	}
+}
+
+func TestContainsKmersStrand(t *testing.T) {
+	idx := buildFM(t, ">r\nAAAA\n")
+	if hits, total, ok := idx.ContainsKmers([]byte("TTTT"), 2, 0.5); ok || hits != 0 || total != 3 {
+		t.Fatalf("forward ContainsKmers(TTTT) = (%d, %d, %v), want (0, 3, false)", hits, total, ok)
+	}
+	if hits, total, ok := idx.ContainsKmersRC([]byte("TTTT"), 2, 0.5); !ok || hits != 3 || total != 3 {
+		t.Fatalf("ContainsKmersRC(TTTT) = (%d, %d, %v), want (3, 3, true)", hits, total, ok)
+	}
+}
+
+func TestNonZeroInitialCheckpointRejected(t *testing.T) {
+	fm := &fmIndex{
+		n:          2,
+		sigma:      2,
+		bitsPerSym: 1,
+		symToByte:  []byte{0, 'A'},
+		cTable:     []uint64{0, 1},
+		planes:     []uint64{0}, // two symbols, invalid non-zero initial checkpoint offsets
+		ck32:       []uint32{1, 0, 1, 1},
+	}
+	fm.byteToSym[0] = 0
+	fm.byteToSym['A'] = 1
+	if err := fm.validateTables(numBlocks(fm.n)); err == nil {
+		t.Fatal("expected error for non-zero initial FM-index checkpoint")
 	}
 }

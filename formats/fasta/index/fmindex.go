@@ -416,6 +416,9 @@ func (fm *fmIndex) validateTables(numBlocks uint64) error {
 	sigma := uint64(fm.sigma)
 	var sum uint64
 	for s := range sigma {
+		if fm.checkpoint(int(s)) != 0 {
+			return fmt.Errorf("fasta/index: non-zero initial FM-index checkpoint")
+		}
 		if fm.cTable[s] != sum {
 			return fmt.Errorf("fasta/index: invalid FM-index C table")
 		}

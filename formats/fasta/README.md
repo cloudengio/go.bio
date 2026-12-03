@@ -467,7 +467,8 @@ func (t T) AppendWrapped(b []byte, width int) ([]byte, error)
 ```
 AppendWrapped appends the FASTA representation of t to b, wrapping sequence
 lines at width columns (or on a single line if width <= 0), without a
-trailing newline.
+trailing newline. It returns an error if any emitted sequence line would
+begin with a FASTA control marker ('>', '#', or ';').
 
 
 ```go

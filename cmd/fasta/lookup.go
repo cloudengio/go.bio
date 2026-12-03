@@ -69,7 +69,7 @@ func (c *lookupCommand) run(ctx context.Context, values any, args []string) erro
 		return fmt.Errorf("--max-hits must be >= 0, got %d", lf.MaxHits)
 	}
 
-	queryFiles, err := normalizeQueryFiles(args[1:], lf.Queries, lf.Output)
+	queryFiles, err := normalizeQueryFiles(args[0], args[1:], lf.Queries, lf.Output)
 	if err != nil {
 		return err
 	}
@@ -95,7 +95,10 @@ func (c *lookupCommand) run(ctx context.Context, values any, args []string) erro
 	return commit(runErr)
 }
 
-func normalizeQueryFiles(posArgs []string, flagQueries, outPath string) ([]string, error) {
+func normalizeQueryFiles(idxPath string, posArgs []string, flagQueries, outPath string) ([]string, error) {
+	if err := cliutil.CheckDistinct(idxPath, outPath); err != nil {
+		return nil, err
+	}
 	total := len(posArgs)
 	if flagQueries != "" {
 		total++
@@ -232,7 +235,7 @@ func (c *lookupCommand) evalQueryFile(ctx context.Context, idx *index.T, path st
 		return err
 	}
 
-	if isFASTA && !lf.IDs {
+	if isFASTA {
 		return evalFASTAQueries(ctx, idx, br, lf, emit)
 	}
 	return evalLineQueries(ctx, idx, br, lf, emit)
@@ -243,7 +246,13 @@ func evalFASTAQueries(ctx context.Context, idx *index.T, br *bufio.Reader, lf *l
 	defer func() { _ = sc.Close() }()
 	for sc.Scan(ctx) {
 		rec := sc.Data()
-		if err := emit(evalSeqQuery(idx, rec.ID, rec.Seq, lf)); err != nil {
+		var res lookupResult
+		if lf.IDs {
+			res = evalIDQuery(idx, rec.ID, lf)
+		} else {
+			res = evalSeqQuery(idx, rec.ID, rec.Seq, lf)
+		}
+		if err := emit(res); err != nil {
 			return err
 		}
 	}
@@ -289,10 +298,29 @@ func peekIsFASTA(br *bufio.Reader) (bool, error) {
 		switch b[0] {
 		case ' ', '\t', '\r', '\n':
 			_, _ = br.ReadByte()
+		case ';', '#':
+			if err := skipCommentLine(br); err != nil {
+				if errors.Is(err, io.EOF) {
+					return false, nil
+				}
+				return false, err
+			}
 		case '>':
 			return true, nil
 		default:
 			return false, nil
+		}
+	}
+}
+
+func skipCommentLine(br *bufio.Reader) error {
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+			return err
+		}
+		if len(chunk) > 0 && chunk[len(chunk)-1] == '\n' {
+			return nil
 		}
 	}
 }
@@ -320,7 +348,15 @@ func evalSeqQuery(idx *index.T, label string, seq []byte, lf *lookupFlags) looku
 		Kind:  "seq",
 	}
 	if lf.MinKmerFrac < 1.0 || idx.Mode() == index.ModeKmer {
-		hits, total, ok := idx.ContainsKmers(seq, lf.KmerSize, lf.MinKmerFrac)
+		var (
+			hits, total int
+			ok          bool
+		)
+		if lf.RC {
+			hits, total, ok = idx.ContainsKmersRC(seq, lf.KmerSize, lf.MinKmerFrac)
+		} else {
+			hits, total, ok = idx.ContainsKmers(seq, lf.KmerSize, lf.MinKmerFrac)
+		}
 		res.Found = ok
 		res.KmerHits = &hits
 		res.KmerTotal = &total

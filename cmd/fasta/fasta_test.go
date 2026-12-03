@@ -398,3 +398,66 @@ func TestLookupStreamedJSON(t *testing.T) {
 		}
 	}
 }
+
+func TestLookupOverwriteAndDetectionRegressions(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	faPath := writeTestFile(t, dir, "ref.fa", ">chr1 desc1\nGGGGAAAA\n>chr2 desc2\nTTTTTTTT\n", false)
+	idxPath := filepath.Join(dir, "ref.fidx")
+	if _, err := runFasta(ctx, "", "index", "--output="+idxPath, faPath); err != nil {
+		t.Fatal(err)
+	}
+	origBytes, err := os.ReadFile(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// #1: output must not overwrite the loaded index file.
+	if _, err := runFasta(ctx, "", "lookup", "--seq=GGGG", "--output="+idxPath, idxPath); err == nil {
+		t.Fatal("expected error when --output matches loaded index file")
+	}
+	afterBytes, err := os.ReadFile(idxPath)
+	if err != nil || !bytes.Equal(origBytes, afterBytes) {
+		t.Fatal("index file was modified despite overwrite check")
+	}
+
+	// #5: --ids parses FASTA query records instead of treating header/seq lines as IDs.
+	qFASTA := writeTestFile(t, dir, "ids.fa", ">chr1 extra\nZZZZ\n>missing\nGGGGAAAA\n", false)
+	got, err := runFasta(ctx, "", "lookup", "--ids", idxPath, qFASTA)
+	if err != nil || got != "chr1\ttrue\nmissing\tfalse\n" {
+		t.Fatalf("--ids on FASTA file: %q, err=%v", got, err)
+	}
+
+	// #6: leading ';' or '#' comment lines do not prevent FASTA detection.
+	commentFASTA := writeTestFile(t, dir, "commented.fa", "; lead comment\n# second comment\n>q1\nGGGG\nAAAA\n", false)
+	got, err = runFasta(ctx, "", "lookup", idxPath, commentFASTA)
+	if err != nil || got != "q1\ttrue\n" {
+		t.Fatalf("comment-prefixed FASTA query file: %q, err=%v", got, err)
+	}
+}
+
+func TestLookupRCStrandAndFilterWrapRegressions(t *testing.T) {
+	ctx := context.Background()
+	fmPath, _, _, _ := buildLookupIndexes(ctx, t)
+
+	// #7: FM-index k-mer containment honors --rc instead of checking both strands unconditionally.
+	got, err := runFasta(ctx, "", "lookup", "--k=2", "--min-kmer-frac=0.5", "--seq=TTTT", fmPath)
+	if err != nil || !strings.HasPrefix(got, "TTTT\tfalse\tkmers=0/3") {
+		t.Fatalf("expected false without --rc, got %q, err=%v", got, err)
+	}
+	got, err = runFasta(ctx, "", "lookup", "--rc", "--k=2", "--min-kmer-frac=0.5", "--seq=TTTT", fmPath)
+	if err != nil || !strings.HasPrefix(got, "TTTT\ttrue\tkmers=3/3") {
+		t.Fatalf("expected true with --rc, got %q, err=%v", got, err)
+	}
+
+	// #8: fasta filter propagates AppendWrapped error when wrapping introduces a control marker.
+	dir := t.TempDir()
+	inPath := writeTestFile(t, dir, "marker.fa", ">a\nA#B\n", false)
+	outPath := filepath.Join(dir, "out.fa")
+	if _, err := runFasta(ctx, "", "filter", "--expr=id=a", "--width=1", "--output="+outPath, inPath); err == nil {
+		t.Fatal("expected error wrapping '#' at column 0")
+	}
+	if _, err := os.Stat(outPath); !os.IsNotExist(err) {
+		t.Fatalf("expected failed filter not to create output file %q", outPath)
+	}
+}
