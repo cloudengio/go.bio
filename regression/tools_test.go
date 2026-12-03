@@ -79,6 +79,7 @@ var toolSpecs = map[string]toolSpec{
 	// version is checked by nucmer's entry, so tests require both.
 	"delta-filter": {},
 	"awk":          {},
+	"python3":      {"python", []string{"--version"}, regexp.MustCompile(`Python (\d+\.\d+)`)},
 }
 
 // pinnedVersions returns the package versions pinned in environment.yml.
