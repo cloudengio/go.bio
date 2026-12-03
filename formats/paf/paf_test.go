@@ -7,6 +7,7 @@ package paf_test
 import (
 	"context"
 	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -448,6 +449,36 @@ func TestWithTagKeys(t *testing.T) {
 	}
 	if len(got[1].Tags) != 0 || len(got[2].Tags) != 0 {
 		t.Fatalf("unexpected retained tags: %+v, %+v", got[1].Tags, got[2].Tags)
+	}
+}
+
+type cancelAfterRead struct {
+	r      io.Reader
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfterRead) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.cancel()
+	}
+	return n, err
+}
+
+func TestPopNCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// All 3 records are buffered in the first Read, after which cancel() runs.
+	// PopN must check ctx.Err() between lines rather than parsing the rest of items.
+	rd := paf.NewReader(&cancelAfterRead{r: strings.NewReader(samplePAF), cancel: cancel})
+	items := make([]paf.T, 3)
+	n, hasMore, err := rd.PopN(ctx, items)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got err=%v, want context.Canceled", err)
+	}
+	if !hasMore || n != 1 {
+		t.Fatalf("got n=%d hasMore=%v, want n=1 hasMore=true", n, hasMore)
 	}
 }
 

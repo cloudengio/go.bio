@@ -406,11 +406,21 @@ func TestANICLIFormatsAndErrors(t *testing.T) {
 		t.Fatalf("unexpected JSON output: err=%v data=%s", err, data)
 	}
 
+	// MUMmer scoring + ordered ties flags.
+	out.Reset()
+	if err := createCLI(strings.NewReader(inPAF), &out, &errOut).DispatchWithArgs(ctx, "paf", "ani", "--scoring=mummer", "--ties=ordered"); err != nil {
+		t.Fatalf("paf ani --scoring=mummer --ties=ordered failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "r1\tq1\t1.000000\t0.950000\t0.950000") {
+		t.Fatalf("unexpected mummer TSV output: %q", out.String())
+	}
+
 	// Error cases: negative threads, invalid thresholds, output == fasta.
 	faPath := writeTestFile(t, dir, "s.fa", ">q1\nACGT\n", false)
 	for _, args := range [][]string{
 		{"ani", "--threads=-1"},
 		{"ani", "--min-coverage=2"},
+		{"ani", "--min-coverage=NaN"},
 		{"ani", "--fasta=" + faPath, "--output=" + faPath},
 	} {
 		if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "paf", args...); err == nil {

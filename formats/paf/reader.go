@@ -163,6 +163,9 @@ func (r *Reader) PopN(ctx context.Context, items []T) (int, bool, error) {
 	}
 	n := 0
 	for n < len(items) {
+		if err := ctx.Err(); err != nil {
+			return n, true, err
+		}
 		line, eof, err := textstream.ReadLine(r.br, &r.lineBuf, &r.lineNum)
 		if err != nil {
 			return n, true, err

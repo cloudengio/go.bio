@@ -6,6 +6,8 @@ package ani
 
 import (
 	"cmp"
+	"container/heap"
+	"math"
 	"math/rand/v2"
 	"slices"
 )
@@ -100,33 +102,88 @@ func pairLIS(blocks []Block, order []int, useQuery bool, ties TieBreak, rng *ran
 		dp[i] = float64(b.Matches)
 		prev[i] = -1
 	}
-	for i := 1; i < n; i++ {
-		si, _ := blockSpan(blocks[s[i]], useQuery)
-		scoreI := float64(blocks[s[i]].Matches)
-		for j := range i {
-			if ends[j] >= ends[i] {
-				continue // contained blocks cannot extend j on this axis
-			}
-			var penalty float64
-			if ends[j] > si {
-				penalty = float64(ends[j]-si) * max(idy[i], idy[j])
-			}
-			cand := dp[j] + scoreI - penalty
-			var d int64
-			if ties != TieInput {
-				d = diff[j] + diffAligns(blocks[s[i]], blocks[s[j]])
-			}
-			if pairBetter(cand, d, dp[i], diff[i], ties) {
-				dp[i], prev[i], diff[i] = cand, j, d
-			}
-		}
-	}
+	runPairLISDP(blocks, s, useQuery, ends, idy, dp, diff, prev, ties)
 
 	var out []int
 	for cur := pairBest(dp, diff, ties, rng); cur != -1; cur = prev[cur] {
 		out = append(out, s[cur])
 	}
 	return out
+}
+
+func runPairLISDP(blocks []Block, s []int, useQuery bool, ends []int64, idy, dp []float64, diff []int64, prev []int, ties TieBreak) {
+	n := len(s)
+	active := make(lisEndHeap, 0, min(n, 64))
+	poolDP := math.Inf(-1)
+	var pool []int
+
+	consider := func(i, j int, si int64, scoreI float64) {
+		var penalty float64
+		if ends[j] > si {
+			penalty = float64(ends[j]-si) * max(idy[i], idy[j])
+		}
+		cand := dp[j] + scoreI - penalty
+		var d int64
+		if ties != TieInput {
+			d = diff[j] + diffAligns(blocks[s[i]], blocks[s[j]])
+		}
+		if pairBetter(cand, d, dp[i], diff[i], j, prev[i], ties) {
+			dp[i], prev[i], diff[i] = cand, j, d
+		}
+	}
+
+	heap.Push(&active, lisEndItem{end: ends[0], idx: 0})
+	for i := 1; i < n; i++ {
+		si, ei := blockSpan(blocks[s[i]], useQuery)
+		for len(active) > 0 && active[0].end < si {
+			j := heap.Pop(&active).(lisEndItem).idx
+			poolDP, pool = updateDisjointPool(dp, j, poolDP, pool, ties)
+		}
+		scoreI := float64(blocks[s[i]].Matches)
+		for _, j := range pool {
+			consider(i, j, si, scoreI)
+		}
+		for _, item := range active {
+			if ends[item.idx] < ei {
+				consider(i, item.idx, si, scoreI)
+			}
+		}
+		heap.Push(&active, lisEndItem{end: ei, idx: i})
+	}
+}
+
+func updateDisjointPool(dp []float64, j int, poolDP float64, pool []int, ties TieBreak) (float64, []int) {
+	// Keep every disjoint predecessor within floating-point rounding tolerance
+	// of poolDP because dp[j1] and dp[j2] differing by a few ULPs can add
+	// to the same float64 dp[j] + scoreI on a later block.
+	const ulpTol = 1e-12
+	if len(pool) == 0 {
+		return dp[j], append(pool, j)
+	}
+	tol := ulpTol * (1 + math.Abs(max(dp[j], poolDP)))
+	if dp[j] > poolDP+tol {
+		return dp[j], append(pool[:0], j)
+	}
+	if dp[j] > poolDP {
+		poolDP = dp[j]
+		tol = ulpTol * (1 + math.Abs(poolDP))
+		pool = slices.DeleteFunc(pool, func(k int) bool { return poolDP-dp[k] > tol })
+		return poolDP, append(pool, j)
+	}
+	if poolDP-dp[j] > tol {
+		return poolDP, pool
+	}
+	if ties == TieInput {
+		for idx, k := range pool {
+			if dp[k] == dp[j] {
+				if j < k {
+					pool[idx] = j
+				}
+				return poolDP, pool
+			}
+		}
+	}
+	return poolDP, append(pool, j)
 }
 
 // comparePairBlocks orders blocks by start and then by decreasing end; for
@@ -150,13 +207,19 @@ func comparePairBlocks(a, b Block, useQuery bool, ties TieBreak) int {
 
 // pairBetter reports whether a candidate chain of score cand and diff d
 // replaces the current one: paf2ani keeps the first strictly higher score
-// (TieInput); otherwise equal scores are decided by the smaller diff, as
-// MUMmer does.
-func pairBetter(cand float64, d int64, cur float64, curDiff int64, ties TieBreak) bool {
+// (TieInput, matching j order when two candidates tie); otherwise equal
+// scores are decided by the smaller diff, as MUMmer does, then smallest j.
+func pairBetter(cand float64, d int64, cur float64, curDiff int64, j, curPrev int, ties TieBreak) bool {
 	if ties == TieInput {
+		return cand > cur || (cand == cur && curPrev >= 0 && j < curPrev)
+	}
+	if cand != cur {
 		return cand > cur
 	}
-	return cand > cur || (cand == cur && d < curDiff)
+	if d != curDiff {
+		return d < curDiff
+	}
+	return curPrev >= 0 && j < curPrev
 }
 
 // pairBest returns the position at which the best chain ends: the first

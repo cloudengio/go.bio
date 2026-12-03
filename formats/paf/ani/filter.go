@@ -170,9 +170,12 @@ func filterMUMmer(ctx context.Context, shards []map[uint64]*pairData, o options)
 // parallelFor calls fn for each of 0..n-1 using up to workers goroutines,
 // stopping early if ctx is canceled.
 func parallelFor(ctx context.Context, n, workers int, fn func(int)) {
+	if n <= 0 {
+		return
+	}
 	var next atomic.Int64
 	var wg sync.WaitGroup
-	for range min(max(workers, 1), max(n, 1)) {
+	for range min(max(workers, 1), n) {
 		wg.Go(func() {
 			for ctx.Err() == nil {
 				i := int(next.Add(1) - 1)

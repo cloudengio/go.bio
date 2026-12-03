@@ -305,6 +305,12 @@ I_local, I_global) to b without a trailing newline.
 
 
 ```go
+func (r Result) String() string
+```
+String returns r formatted by [Result.AppendTSV].
+
+
+```go
 func (r Result) ToANI() bioani.T
 ```
 ToANI converts r into a normalized cloudeng.io/bio/formats/ani.T record

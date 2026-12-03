@@ -42,6 +42,11 @@ type Result struct {
 // rows.
 const TSVHeader = "reference\tquery\tC\tI_local\tI_global\n"
 
+// String returns r formatted by [Result.AppendTSV].
+func (r Result) String() string {
+	return string(r.AppendTSV(make([]byte, 0, 96)))
+}
+
 // AppendTSV appends the 5-column tab-delimited summary
 // (reference, query, C, I_local, I_global) to b without a trailing newline.
 func (r Result) AppendTSV(b []byte) []byte {
@@ -260,14 +265,17 @@ func resolveOptions(opts []Option) (options, error) {
 	for _, fn := range opts {
 		fn(&o)
 	}
-	if o.minCoverage < 0 || o.minCoverage > 1 {
+	if !(o.minCoverage >= 0 && o.minCoverage <= 1) {
 		return options{}, fmt.Errorf("paf/ani: min-coverage must be in [0, 1], got %v", o.minCoverage)
 	}
-	if o.minIdentity < 0 || o.minIdentity > 1 {
+	if !(o.minIdentity >= 0 && o.minIdentity <= 1) {
 		return options{}, fmt.Errorf("paf/ani: min-identity must be in [0, 1], got %v", o.minIdentity)
 	}
-	if o.maxOverlap < 0 || o.maxOverlap > 100 {
+	if !(o.maxOverlap >= 0 && o.maxOverlap <= 100) {
 		return options{}, fmt.Errorf("paf/ani: max-overlap must be in [0, 100], got %v", o.maxOverlap)
+	}
+	if math.IsNaN(o.epsilon) {
+		return options{}, fmt.Errorf("paf/ani: epsilon must not be NaN")
 	}
 	switch o.scoring {
 	case ScoringPAF2ANI, ScoringMUMmer:

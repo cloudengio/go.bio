@@ -62,6 +62,9 @@ func TestResultFormattingAndConversion(t *testing.T) {
 	if line := string(r.AppendTSV(nil)); line != "ref2\tqry2\t0.500000\t0.800000\t0.400000" {
 		t.Fatalf("unexpected TSV line: %q", line)
 	}
+	if str := r.String(); str != "ref2\tqry2\t0.500000\t0.800000\t0.400000" {
+		t.Fatalf("unexpected Result.String(): %q", str)
+	}
 }
 
 func TestComputeOptionsAndLargeCoords(t *testing.T) {
@@ -99,6 +102,19 @@ func TestComputeOptionsAndLargeCoords(t *testing.T) {
 	}
 	if _, _, err := Compute(ctx, strings.NewReader(""), WithMinIdentity(-0.1)); err == nil {
 		t.Fatal("expected error for invalid min-identity")
+	}
+	for _, tc := range []struct {
+		name string
+		opt  Option
+	}{
+		{"min-coverage NaN", WithMinCoverage(math.NaN())},
+		{"min-identity NaN", WithMinIdentity(math.NaN())},
+		{"max-overlap NaN", WithMaxOverlap(math.NaN())},
+		{"epsilon NaN", WithEpsilon(math.NaN())},
+	} {
+		if _, _, err := Compute(ctx, strings.NewReader(""), tc.opt); err == nil {
+			t.Fatalf("expected error for %s", tc.name)
+		}
 	}
 }
 
