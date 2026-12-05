@@ -345,3 +345,70 @@ NUCMER
 		}
 	}
 }
+
+// TestWriterRoundTripPROMER checks that the orientation of each sequence is
+// preserved: promer writes the reference coordinates descending for a
+// reverse reading frame of the reference, which the strand alone does not
+// capture.
+func TestWriterRoundTripPROMER(t *testing.T) {
+	input := `/tmp/ref.fa /tmp/qry.fa
+PROMER
+>r1 q1 900 600
+1 300 1 300 4 2 0
+0
+1 300 600 301 4 2 1
+10
+0
+300 1 1 300 3 1 0
+-7
+0
+300 1 600 301 2 2 0
+0
+`
+	type orient struct {
+		strand      byte
+		refReversed bool
+	}
+	want := []orient{{'+', false}, {'-', false}, {'-', true}, {'+', true}}
+	var buf bytes.Buffer
+	dr := delta.NewReader(strings.NewReader(input))
+	hdr, err := dr.ReadHeader()
+	if err != nil {
+		t.Fatalf("ReadHeader: %v", err)
+	}
+	w := delta.NewWriter(&buf)
+	if err := w.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	sc := dr.Scanner()
+	defer func() { _ = sc.Close() }()
+	i := 0
+	for sc.Scan(t.Context()) {
+		rec := sc.Data()
+		if i >= len(want) {
+			t.Fatalf("too many records")
+		}
+		if got := (orient{rec.Strand, rec.RefReversed}); got != want[i] {
+			t.Errorf("rec[%d]: got %c/%v, want %c/%v", i, got.strand, got.refReversed, want[i].strand, want[i].refReversed)
+		}
+		if rec.RefStart != 0 || rec.RefEnd != 300 {
+			t.Errorf("rec[%d]: reference not normalized: [%d, %d)", i, rec.RefStart, rec.RefEnd)
+		}
+		if err := w.WriteRecord(rec); err != nil {
+			t.Fatal(err)
+		}
+		i++
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if i != len(want) {
+		t.Fatalf("got %d records, want %d", i, len(want))
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != input {
+		t.Errorf("round trip differs:\n got:\n%s\nwant:\n%s", buf.String(), input)
+	}
+}

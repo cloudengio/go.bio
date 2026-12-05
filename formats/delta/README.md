@@ -442,6 +442,7 @@ type T struct {
 	QueryStart  int64
 	QueryEnd    int64
 	Strand      byte // '+' or '-'
+	RefReversed bool
 	Errors      int64
 	SimErrors   int64
 	StopCodons  int64
@@ -454,7 +455,12 @@ T represents a single alignment block from a MUMmer .delta file.
 
 RefStart..RefEnd and QueryStart..QueryEnd are normalized to 0-based,
 half-open intervals matching PAF conventions, with Strand indicating
-relative orientation ('+' or '-').
+relative orientation ('+' or '-'). RefReversed records that the reference
+coordinates were descending in the .delta file, as promer writes them for
+alignments in a reverse reading frame of the reference (nucmer always writes
+them ascending); the query coordinates were descending if Strand differs
+from that. [Writer] uses both to write the coordinates back as they were
+read.
 
 ### Methods
 

@@ -13,6 +13,8 @@ Format libraries live under formats/:
   - formats/paf and formats/paf/ani: PAF alignment parser, statistics,
     boolean filtering, and pairwise ANI computation (paf2ani / MUMmer
     delta-filter).
+  - formats/delta: MUMmer .delta parser, writer, PAF converter, boolean
+    filtering, statistics, and pairwise ANI computation.
   - formats/ani: parser, normalizer, filter, and statistics for ANI tables
     (fastANI, skani, BLAST, MUMmer, Mash, sourmash).
   - formats/graphml and formats/graphml/index: streaming GraphML parser,
@@ -22,6 +24,7 @@ Format libraries live under formats/:
 Command-line tools live under cmd/:
   - cmd/fasta: fasta filter, stats, index, lookup, operands
   - cmd/paf: paf filter, ani, stats, operands
+  - cmd/delta: delta filter, topaf, ani, stats, operands
   - cmd/ani: ani filter, stats, operands
   - cmd/graphml: graphml index, filter, stats, clusters, members, items,
     neighbors, operands
@@ -45,6 +48,7 @@ Run directly from the repository root:
 ```sh
 go run ./cmd/fasta --help
 go run ./cmd/paf --help
+go run ./cmd/delta --help
 go run ./cmd/ani --help
 go run ./cmd/graphml --help
 ```
@@ -52,10 +56,10 @@ go run ./cmd/graphml --help
 Or build binaries into your `$GOBIN` / `PATH`:
 
 ```sh
-go install ./cmd/fasta ./cmd/paf ./cmd/ani ./cmd/graphml
+go install ./cmd/fasta ./cmd/paf ./cmd/delta ./cmd/ani ./cmd/graphml
 ```
 
-The examples below use `fasta`, `paf`, `ani`, and `graphml` (replace with `go run ./cmd/<tool>` if running without installing).
+The examples below use `fasta`, `paf`, `delta`, `ani`, and `graphml` (replace with `go run ./cmd/<tool>` if running without installing).
 
 ---
 
@@ -146,6 +150,29 @@ paf ani --fasta=plasmids.fidx --expr='alen=>=500' \
 ```
 
 Note: `--fasta` accepts `.fidx`, `.fai`, `.len`, or plain/gzipped FASTA files (used for sequence lengths and missing `1.0` self-diagonals).
+
+---
+
+## `delta` — MUMmer `.delta` Files, PAF Conversion, and ANI
+
+`delta` reads and writes MUMmer `.delta` files (both `NUCMER` and `PROMER`), converts alignments to PAF (matching `paftools.js delta2paf`), and computes pairwise ANI using the same 1-to-1 delta-filter and metric engine as `paf ani`:
+
+```sh
+# Summarize alignments in a .delta file
+delta stats alignments.delta.gz
+
+# Filter alignments (keeps canonical .delta header and grouped '>' records)
+delta filter --expr='identity=>=0.95 && alen=>=500 && rname-in=plasmids.fidx' \
+  --output=hq.delta alignments.delta.gz
+
+# Convert MUMmer .delta to PAF with NM:i: and cg:Z: CIGAR tags
+delta topaf --output=alignments.paf alignments.delta.gz
+
+# Compute pairwise ANI directly from .delta (lengths come from '>' headers;
+# optional --fasta restricts to known sequences and adds 1.0 self-diagonals)
+delta ani --scoring=paf2ani --ties=ordered --min-coverage=0.8 \
+  --format=tsv --output=ani.tsv alignments.delta.gz
+```
 
 ---
 

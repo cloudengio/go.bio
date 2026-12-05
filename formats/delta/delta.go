@@ -77,7 +77,12 @@ func (h Header) AppendText(b []byte) ([]byte, error) {
 //
 // RefStart..RefEnd and QueryStart..QueryEnd are normalized to 0-based,
 // half-open intervals matching PAF conventions, with Strand indicating relative
-// orientation ('+' or '-').
+// orientation ('+' or '-'). RefReversed records that the reference
+// coordinates were descending in the .delta file, as promer writes them for
+// alignments in a reverse reading frame of the reference (nucmer always writes
+// them ascending); the query coordinates were descending if Strand differs
+// from that. [Writer] uses both to write the coordinates back as they were
+// read.
 type T struct {
 	RefName     string
 	RefLength   int64
@@ -88,6 +93,7 @@ type T struct {
 	QueryStart  int64
 	QueryEnd    int64
 	Strand      byte // '+' or '-'
+	RefReversed bool
 	Errors      int64
 	SimErrors   int64
 	StopCodons  int64
@@ -349,7 +355,10 @@ func (w *Writer) WriteRecord(rec T) error {
 
 	r0, r1 := rec.RefStart+1, rec.RefEnd
 	q0, q1 := rec.QueryStart+1, rec.QueryEnd
-	if rec.Strand == '-' {
+	if rec.RefReversed {
+		r0, r1 = r1, r0
+	}
+	if (rec.Strand == '-') != rec.RefReversed {
 		q0, q1 = q1, q0
 	}
 	w.buf = strconv.AppendInt(w.buf, r0, 10)
@@ -500,6 +509,7 @@ func parseBlockHeader(line []byte, g groupHeader, prog Program, scratch [][]byte
 		QueryStart:  qStart,
 		QueryEnd:    qEnd,
 		Strand:      strand,
+		RefReversed: vals[0] > vals[1],
 		Errors:      vals[4],
 		SimErrors:   vals[5],
 		StopCodons:  vals[6],
