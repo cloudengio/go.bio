@@ -9,6 +9,13 @@ signal-handling, filtering and output-format helpers for cmd/paf and
 cmd/ani.
 
 ## Functions
+### Func BuildANIOptions
+```go
+func BuildANIOptions(ctx context.Context, af *ANIFlags) ([]pafani.Option, error)
+```
+BuildANIOptions converts af into [pafani.Option] values (excluding filter
+expressions, which depend on the alignment format).
+
 ### Func CheckDistinct
 ```go
 func CheckDistinct(inPath, outPath string) error
@@ -85,6 +92,12 @@ is detected from its magic number. A file output is written to a temporary
 file that is renamed into place only if fn succeeds, so that a failure never
 leaves a partial or truncated output.
 
+### Func WriteANIResults
+```go
+func WriteANIResults(out io.Writer, results []pafani.Result, format ANIOutputFormat) error
+```
+WriteANIResults formats results to out according to format.
+
 ### Func WriteJSON
 ```go
 func WriteJSON(out io.Writer, v any) error
@@ -94,6 +107,103 @@ WriteJSON writes v to out as indented JSON.
 
 
 ## Types
+### Type ANIFlags
+```go
+type ANIFlags struct {
+	Fasta         string                      `subcmd:"fasta,,'optional sequence length or index file (.fidx, .fai, .len, or plain/gzipped FASTA)'"`
+	Expr          string                      `subcmd:"expr,,optional boolean filter expression applied before computing ANI"`
+	MinCoverage   float64                     `subcmd:"min-coverage,0.0,'minimum unique query coverage in [0, 1] to emit a pair'"`
+	MinIdentity   float64                     `subcmd:"min-identity,0.0,'minimum local identity in [0, 1] to emit a pair'"`
+	DeltaFilter   bool                        `subcmd:"delta-filter,true,apply MUMmer delta-filter -q -r (1-to-1 LIS block filtering) per pair"`
+	Scoring       flags.Enum[ANIScoringFlag]  `subcmd:"scoring,paf2ani,'delta filter scoring: paf2ani (each pair separately, as MobMess paf2ani) or mummer (each sequence, as MUMmer delta-filter -q -r)'"`
+	Ties          flags.Enum[ANITiesFlag]     `subcmd:"ties,ordered,'how the delta filter breaks ties: ordered (deterministic), random (as delta-filter; see --seed), or input (by input order, as paf2ani with one thread)'"`
+	Seed          uint64                      `subcmd:"seed,1,seed for --ties=random"`
+	MaxOverlap    float64                     `subcmd:"max-overlap,100,'maximum overlap of chained alignments, as a percentage of either, for --scoring=mummer (delta-filter -o)'"`
+	Epsilon       float64                     `subcmd:"epsilon,-1,'score difference, as a percentage, within which chains are equivalent for --scoring=mummer (delta-filter -e); negative keeps one best chain, otherwise all equivalent chains are kept'"`
+	SelfDiagonals bool                        `subcmd:"self-diagonals,true,emit missing 1.0 self-diagonals when --fasta is provided"`
+	Threads       int                         `subcmd:"threads,0,number of worker goroutines (defaults to CPU count)"`
+	Format        flags.Enum[ANIOutputFormat] `subcmd:"format,tsv,'output format: tsv (reference, query, C, I_local, I_global), ani, or json'"`
+	Output        string                      `subcmd:"output,,output file path (defaults to stdout)"`
+}
+```
+ANIFlags holds the CLI flags shared between pairwise ANI commands (`paf ani`
+and `delta ani`). Callers apply their own format-specific filter parser to
+Expr.
+
+### Methods
+
+```go
+func (af *ANIFlags) Validate() error
+```
+Validate checks ANI flag bounds and ensures Output does not collide with
+Fasta.
+
+
+
+
+### Type ANIOutputFormat
+```go
+type ANIOutputFormat string
+```
+ANIOutputFormat identifies the output format for pairwise ANI commands.
+
+### Constants
+### ANIFormatTSV, ANIFormatANI, ANIFormatJSON
+```go
+const (
+	// ANIFormatTSV writes tab-separated reference, query, C, I_local, I_global rows.
+	ANIFormatTSV ANIOutputFormat = "tsv"
+	// ANIFormatANI writes 4-column query, reference, ANI percentage, covered fraction rows.
+	ANIFormatANI ANIOutputFormat = "ani"
+	// ANIFormatJSON writes a JSON array of [pafani.Result] values.
+	ANIFormatJSON ANIOutputFormat = "json"
+)
+```
+
+
+
+### Methods
+
+```go
+func (ANIOutputFormat) EnumValues() map[string]ANIOutputFormat
+```
+EnumValues implements [flags.EnumValue].
+
+
+
+
+### Type ANIScoringFlag
+```go
+type ANIScoringFlag pafani.Scoring
+```
+ANIScoringFlag adapts [pafani.Scoring] for [flags.Enum].
+
+### Methods
+
+```go
+func (ANIScoringFlag) EnumValues() map[string]ANIScoringFlag
+```
+EnumValues implements [flags.EnumValue].
+
+
+
+
+### Type ANITiesFlag
+```go
+type ANITiesFlag pafani.TieBreak
+```
+ANITiesFlag adapts [pafani.TieBreak] for [flags.Enum].
+
+### Methods
+
+```go
+func (ANITiesFlag) EnumValues() map[string]ANITiesFlag
+```
+EnumValues implements [flags.EnumValue].
+
+
+
+
 ### Type Filter
 ```go
 type Filter[R any] struct {

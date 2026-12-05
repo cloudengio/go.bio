@@ -131,6 +131,52 @@ Block represents a single alignment interval between a (reference, query)
 pair, in PAF's 0-based, half-open coordinates.
 
 
+### Type Collector
+```go
+type Collector struct {
+	// contains filtered or unexported fields
+}
+```
+Collector accumulates alignment blocks for (reference, query) pairs and
+evaluates pairwise coverage and ANI. It allows callers reading non-PAF
+alignment formats (such as MUMmer .delta files) to reuse the same delta
+filtering and ANI computation as [Compute].
+
+### Functions
+
+```go
+func NewCollector(opts ...Option) (*Collector, error)
+```
+NewCollector returns a [Collector] configured by opts.
+
+
+
+### Methods
+
+```go
+func (c *Collector) Add(ref string, refLen int64, qry string, qryLen int64, b Block)
+```
+Add records a single alignment block between ref (with length refLen) and
+qry (with length qryLen). If [WithSequences] was configured, alignments
+whose reference or query is absent from the sequence table are counted in
+[Summary.UnknownSeqs] and ignored.
+
+
+```go
+func (c *Collector) Compute(ctx context.Context) ([]Result, Summary, error)
+```
+Compute applies any configured delta filter and returns the pairwise ANI
+results and summary counts.
+
+
+```go
+func (c *Collector) Skip()
+```
+Skip increments the filtered-out alignment counter in the summary.
+
+
+
+
 ### Type Option
 ```go
 type Option func(*options)
