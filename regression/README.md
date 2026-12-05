@@ -14,6 +14,12 @@ used bioinformatics tools run on the same data:
     and awk, and the alignments kept by MUMmer's delta-filter -q -r from
     nucmer's, which the delta filter of package formats/paf/ani must keep
     with its mummer scoring.
+  - MUMmer .delta: nucmer's and delta-filter's output must be written back
+    unchanged by package formats/delta and convert to the PAF records of
+    paftools.js delta2paf, and ANI computed from it must match ANI from
+    the alignments delta-filter keeps; promer's output, with alignments in
+    reverse reading frames of either sequence, must also be written back
+    unchanged, with the coordinates and frames show-coords reports.
   - ANI: the native output of fastANI, skani, mash and sourmash.
   - GraphML: parsed and analyzed independently with python3
     (xml.etree.ElementTree and scipy.sparse.csgraph) and seqkit for member
@@ -41,16 +47,22 @@ on Windows). The tests are also skipped with -short.
     make regression       # runs the tests against ./.bio-regression
 
     mamba env create -p /opt/bio-regression -f regression/environment.yml
+    regression/fix-env.sh /opt/bio-regression
     BIO_REGRESSION_PREFIX=/opt/bio-regression go test ./regression/...
+
+fix-env.sh repairs bioconda's mummer4 4.0.1 package, which leaves
+placeholders for its install paths in promer so that it fails when run;
+the tests treat an unrepaired promer as missing. It must be run wherever the
+environment is created.
 
 To upgrade a tool, change its pin, recreate the environment and run the
 tests; BIO_REGRESSION_ANY_VERSION=1 runs them against whatever versions are
 installed, to preview an upgrade. The Dockerfile builds an image with Go and
 the environment. The self-hosted CI runner images (built by github-runners
 in cloudengio/citools) install the environment at /opt/bio-regression from
-a copy of environment.yml and set BIO_REGRESSION_PREFIX, so the tools are
-required there; that copy must be updated, and the images rebuilt, when the
-pins change, or the tests fail.
+a copy of environment.yml, apply the same repair as fix-env.sh, and set
+BIO_REGRESSION_PREFIX, so the tools are required there; that copy must be
+updated, and the images rebuilt, when the pins change, or the tests fail.
 
 Where cloudeng.io/bio deliberately differs from a tool, a test records
 the difference so that a change on either side is noticed: seqkit accepts
