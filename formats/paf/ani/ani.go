@@ -413,34 +413,79 @@ func matchesFromRecord(rec paf.T, useDv bool) int64 {
 	return int64(math.Round(float64(rec.AlignmentBlockLength) * (1.0 - dv)))
 }
 
-// Compute parses PAF alignments from r and returns pairwise ANI results and
-// summary counts.
-func Compute(ctx context.Context, r io.Reader, opts ...Option) ([]Result, Summary, error) {
+// Collector accumulates alignment blocks for (reference, query) pairs and
+// evaluates pairwise coverage and ANI. It allows callers reading non-PAF
+// alignment formats (such as MUMmer .delta files) to reuse the same delta
+// filtering and ANI computation as [Compute].
+type Collector struct {
+	o      options
+	shards []map[uint64]*pairData
+	stats  Summary
+}
+
+// NewCollector returns a [Collector] configured by opts.
+func NewCollector(opts ...Option) (*Collector, error) {
 	o, err := resolveOptions(opts)
 	if err != nil {
-		return nil, Summary{}, err
+		return nil, err
+	}
+	return &Collector{
+		o:      o,
+		shards: make([]map[uint64]*pairData, numShards),
+	}, nil
+}
+
+// Add records a single alignment block between ref (with length refLen) and
+// qry (with length qryLen). If [WithSequences] was configured, alignments
+// whose reference or query is absent from the sequence table are counted in
+// [Summary.UnknownSeqs] and ignored.
+func (c *Collector) Add(ref string, refLen int64, qry string, qryLen int64, b Block) {
+	c.stats.Alignments++
+	var refID, qryID uint32
+	if c.o.seqs.explicit {
+		var okR, okQ bool
+		refID, okR = c.o.seqs.lookup(ref)
+		qryID, okQ = c.o.seqs.lookup(qry)
+		if !okR || !okQ {
+			c.stats.UnknownSeqs++
+			return
+		}
+	} else {
+		refID = c.o.seqs.add(ref, refLen)
+		qryID = c.o.seqs.add(qry, qryLen)
+	}
+	b.seq = c.stats.Alignments
+	if addBlock(c.shards, refID, qryID, b) {
+		c.stats.CandidatePairs++
+	}
+	if c.o.progress != nil && c.stats.Alignments%c.o.progressEvery == 0 {
+		c.o.progress(Progress{Alignments: c.stats.Alignments, Pairs: c.stats.CandidatePairs})
+	}
+}
+
+// Skip increments the filtered-out alignment counter in the summary.
+func (c *Collector) Skip() {
+	c.stats.FilteredOut++
+}
+
+// Compute applies any configured delta filter and returns the pairwise ANI
+// results and summary counts.
+func (c *Collector) Compute(ctx context.Context) ([]Result, Summary, error) {
+	if err := applyDeltaFilter(ctx, c.shards, c.o); err != nil {
+		return nil, c.stats, err
 	}
 
-	shards := make([]map[uint64]*pairData, numShards)
-	summary, err := scanAlignments(ctx, r, o, shards)
+	results, seenSelf, dropped, err := evaluateShards(ctx, c.shards, c.o)
 	if err != nil {
-		return nil, summary, err
+		return nil, c.stats, err
 	}
-	if err := applyDeltaFilter(ctx, shards, o); err != nil {
-		return nil, summary, err
-	}
+	c.stats.PairsDropped = dropped
 
-	results, seenSelf, dropped, err := evaluateShards(ctx, shards, o)
-	if err != nil {
-		return nil, summary, err
+	if c.o.selfDiagonals && c.o.seqs.explicit {
+		results, c.stats.SelfDiagonalsAdded = appendSelfDiagonals(results, seenSelf, c.o)
 	}
-	summary.PairsDropped = dropped
-
-	if o.selfDiagonals && o.seqs.explicit {
-		results, summary.SelfDiagonalsAdded = appendSelfDiagonals(results, seenSelf, o)
-	}
-	summary.PairsWritten = int64(len(results))
-	if o.sortResults {
+	c.stats.PairsWritten = int64(len(results))
+	if c.o.sortResults {
 		slices.SortFunc(results, func(a, b Result) int {
 			if c := cmp.Compare(a.Reference, b.Reference); c != 0 {
 				return c
@@ -448,7 +493,20 @@ func Compute(ctx context.Context, r io.Reader, opts ...Option) ([]Result, Summar
 			return cmp.Compare(a.Query, b.Query)
 		})
 	}
-	return results, summary, nil
+	return results, c.stats, nil
+}
+
+// Compute parses PAF alignments from r and returns pairwise ANI results and
+// summary counts.
+func Compute(ctx context.Context, r io.Reader, opts ...Option) ([]Result, Summary, error) {
+	c, err := NewCollector(opts...)
+	if err != nil {
+		return nil, Summary{}, err
+	}
+	if err := scanAlignments(ctx, r, c); err != nil {
+		return nil, c.stats, err
+	}
+	return c.Compute(ctx)
 }
 
 // Stream computes pairwise ANI results from r and passes each [Result] to emit.
@@ -468,34 +526,22 @@ func Stream(ctx context.Context, r io.Reader, emit func(Result) error, opts ...O
 	return summary, nil
 }
 
-func scanAlignments(ctx context.Context, r io.Reader, o options, shards []map[uint64]*pairData) (Summary, error) {
-	pafOpts := buildPAFScannerOpts(o)
+func scanAlignments(ctx context.Context, r io.Reader, c *Collector) error {
+	pafOpts := buildPAFScannerOpts(c.o)
 	sc := paf.NewScanner(r, pafOpts...)
 	defer func() { _ = sc.Close() }()
 
-	hasFilter := !o.filterExpr.IsEmpty()
-	var summary Summary
+	hasFilter := !c.o.filterExpr.IsEmpty()
 	var rec paf.T
 	for sc.Scan(ctx) {
 		rec = sc.Data()
-		if hasFilter && !o.filterExpr.Eval(&rec) {
-			summary.FilteredOut++
+		if hasFilter && !c.o.filterExpr.Eval(&rec) {
+			c.Skip()
 			continue
 		}
-		summary.Alignments++
-		refID, qryID, ok := resolvePairIDs(o.seqs, rec)
-		if !ok {
-			summary.UnknownSeqs++
-			continue
-		}
-		if addBlock(shards, refID, qryID, blockFromRecord(rec, summary.Alignments, o.useDivergence)) {
-			summary.CandidatePairs++
-		}
-		if o.progress != nil && summary.Alignments%o.progressEvery == 0 {
-			o.progress(Progress{Alignments: summary.Alignments, Pairs: summary.CandidatePairs})
-		}
+		c.Add(rec.TargetName, rec.TargetLength, rec.QueryName, rec.QueryLength, blockFromRecord(rec, 0, c.o.useDivergence))
 	}
-	return summary, sc.Err()
+	return sc.Err()
 }
 
 func buildPAFScannerOpts(o options) []paf.Option {
@@ -509,16 +555,6 @@ func buildPAFScannerOpts(o options) []paf.Option {
 		opts = append(opts, paf.WithSkipTags(true))
 	}
 	return opts
-}
-
-func resolvePairIDs(seqs *SeqTable, rec paf.T) (refID, qryID uint32, ok bool) {
-	if seqs.explicit {
-		var okR, okQ bool
-		refID, okR = seqs.lookup(rec.TargetName)
-		qryID, okQ = seqs.lookup(rec.QueryName)
-		return refID, qryID, okR && okQ
-	}
-	return seqs.add(rec.TargetName, rec.TargetLength), seqs.add(rec.QueryName, rec.QueryLength), true
 }
 
 func addBlock(shards []map[uint64]*pairData, refID, qryID uint32, blk Block) bool {

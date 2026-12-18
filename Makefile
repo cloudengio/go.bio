@@ -38,6 +38,7 @@ REGRESSION_PREFIX ?= $(CURDIR)/.bio-regression
 
 regression-env:
 	mamba env create --yes --prefix $(REGRESSION_PREFIX) --file regression/environment.yml
+	regression/fix-env.sh $(REGRESSION_PREFIX)
 
 regression:
 	BIO_REGRESSION_PREFIX=$(REGRESSION_PREFIX) \

@@ -242,6 +242,24 @@ func TestFormats(t *testing.T) {
 	}
 }
 
+func TestPAFANITSVHeader(t *testing.T) {
+	input := "reference\tquery\tC\tI_local\tI_global\nref1\tq1\t0.850000\t0.985000\t0.837250\n"
+	got, err := readAllErr(input)
+	if err != nil {
+		t.Fatalf("readAllErr failed: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d records, want 1", len(got))
+	}
+	r := got[0]
+	if r.Reference != "ref1" || r.Query != "q1" {
+		t.Fatalf("unexpected names: %+v", r)
+	}
+	if math.Abs(r.ANI-98.5) > 1e-6 || math.Abs(r.AlignFractionQuery-85.0) > 1e-6 {
+		t.Fatalf("unexpected scaled metrics: %+v", r)
+	}
+}
+
 func BenchmarkReader(b *testing.B) {
 	for _, bc := range []struct {
 		name, header, line string

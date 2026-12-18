@@ -14,6 +14,7 @@ Run directly from the repository root:
 ```sh
 go run ./cmd/fasta --help
 go run ./cmd/paf --help
+go run ./cmd/delta --help
 go run ./cmd/ani --help
 go run ./cmd/graphml --help
 ```
@@ -21,10 +22,10 @@ go run ./cmd/graphml --help
 Or build binaries into your `$GOBIN` / `PATH`:
 
 ```sh
-go install ./cmd/fasta ./cmd/paf ./cmd/ani ./cmd/graphml
+go install ./cmd/fasta ./cmd/paf ./cmd/delta ./cmd/ani ./cmd/graphml
 ```
 
-The examples below use `fasta`, `paf`, `ani`, and `graphml` (replace with `go run ./cmd/<tool>` if running without installing).
+The examples below use `fasta`, `paf`, `delta`, `ani`, and `graphml` (replace with `go run ./cmd/<tool>` if running without installing).
 
 ---
 
@@ -49,6 +50,13 @@ fasta index --mode=kmer --k=31 --output=plasmids.k31.fidx plasmids.fa.gz
 ### Find Named Sequences
 
 ```sh
+# List all sequence IDs (from a FASTA file or an existing .fidx index)
+fasta list plasmids.fa.gz
+fasta list plasmids.fidx
+
+# Output ID, length, description, and composition columns as TSV or JSON
+fasta list --fields=id,len,gc,n-count,desc --sort=len-desc --format=tsv plasmids.fa.gz
+
 # Fast existence check via .fidx
 fasta lookup --id=AST0016_000000004532 plasmids.fidx
 
@@ -118,6 +126,29 @@ Note: `--fasta` accepts `.fidx`, `.fai`, `.len`, or plain/gzipped FASTA files (u
 
 ---
 
+## `delta` — MUMmer `.delta` Files, PAF Conversion, and ANI
+
+`delta` reads and writes MUMmer `.delta` files (both `NUCMER` and `PROMER`), converts alignments to PAF (matching `paftools.js delta2paf`), and computes pairwise ANI using the same 1-to-1 delta-filter and metric engine as `paf ani`:
+
+```sh
+# Summarize alignments in a .delta file
+delta stats alignments.delta.gz
+
+# Filter alignments (keeps canonical .delta header and grouped '>' records)
+delta filter --expr='identity=>=0.95 && alen=>=500 && rname-in=plasmids.fidx' \
+  --output=hq.delta alignments.delta.gz
+
+# Convert MUMmer .delta to PAF with NM:i: and cg:Z: CIGAR tags
+delta topaf --output=alignments.paf alignments.delta.gz
+
+# Compute pairwise ANI directly from .delta (lengths come from '>' headers;
+# optional --fasta restricts to known sequences and adds 1.0 self-diagonals)
+delta ani --scoring=paf2ani --ties=ordered --min-coverage=0.8 \
+  --format=tsv --output=ani.tsv alignments.delta.gz
+```
+
+---
+
 ## `ani` — Downstream ANI Tables
 
 `ani` auto-detects output from `fastANI`, `skani`, `BLAST`, `MUMmer`, `Mash`, and `sourmash` (use `--input-format` for ambiguous headerless integer tables):
@@ -129,6 +160,14 @@ ani stats --expr='ani=>=95 && qcov=>=80' --format=json ani.tsv
 # Filter and normalize any supported ANI format to standard 5-column TSV
 ani filter --expr='ani=>=95 && (qcov=>=75 || rcov=>=75)' --normalize \
   --output=hq_ani.tsv ani.tsv
+
+# Compare two large ANI tables (supports fastANI, skani, paf/delta ani TSV, etc.)
+ani compare --shards=64 --pairs-out=pair_diffs.tsv minimap2_ani.tsv nucmer_ani.tsv
+
+# Compare two large raw alignment files (PAF vs .delta, PAF vs PAF, or .delta vs .delta)
+# using bounded-memory hash sharding on (reference, query)
+paf compare --shards=64 --min-bases=500 --pairs-out=align_pairs.tsv \
+  alignments.paf.gz nucmer_mummer_align.delta.gz
 ```
 
 ---

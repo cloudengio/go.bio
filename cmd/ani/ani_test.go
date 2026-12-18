@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"cloudeng.io/bio/formats/compare"
 )
 
 const testSkaniData = "" +
@@ -220,5 +222,33 @@ func TestOperandsCLI(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "ani=") || !strings.Contains(out.String(), "self=") {
 		t.Fatalf("unexpected operands output:\n%s", out.String())
+	}
+}
+
+func TestCompareCLI(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	aPath := writeTestFile(t, dir, "a.tsv", "reference\tquery\tC\tI_local\tI_global\nref1\tq1\t0.80\t0.98\t0.784\nref2\tq1\t0.50\t0.90\t0.45\n", false)
+	bPath := writeTestFile(t, dir, "b.tsv.gz", "Ref_file\tQuery_file\tANI\tAlign_fraction_ref\tAlign_fraction_query\nref1\tq1\t98.0\t80.0\t80.0\nref3\tq3\t99.0\t95.0\t95.0\n", true)
+	pairsPath := filepath.Join(dir, "pairs.tsv")
+
+	var out, errOut bytes.Buffer
+	cli := createCLI(strings.NewReader(""), &out, &errOut)
+	if err := cli.DispatchWithArgs(ctx, "ani", "compare", "--format=json", "--shards=4", "--pairs-out="+pairsPath, aPath, bPath); err != nil {
+		t.Fatalf("ani compare failed: %v (stderr: %s)", err, errOut.String())
+	}
+	var res compare.ANIResult
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal compare json: %v\nraw:\n%s", err, out.String())
+	}
+	if res.SharedPairs != 1 || res.OnlyAPairs != 1 || res.OnlyBPairs != 1 {
+		t.Fatalf("unexpected ANI compare result: %+v", res)
+	}
+	pairsBytes, err := os.ReadFile(pairsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(pairsBytes), "reference\tquery\t") || !strings.Contains(string(pairsBytes), "ref1\tq1\ttrue\ttrue") {
+		t.Fatalf("unexpected pairs TSV:\n%s", pairsBytes)
 	}
 }

@@ -7,11 +7,12 @@ package main
 import (
 	"io"
 
+	"cloudeng.io/bio/cmd/internal/cliutil"
 	"cloudeng.io/cmdutil/subcmd"
 )
 
 const cmdSpecYAML = `name: paf
-summary: filter, compute ANI, and compute statistics on PAF alignment files
+summary: filter, compare, compute ANI, and compute statistics on PAF alignment files
 commands:
   - name: filter
     summary: filter records in a PAF file using a boolean expression
@@ -21,6 +22,11 @@ commands:
     summary: compute pairwise ANI and coverage from a PAF alignment file
     arguments:
       - "[file] - PAF file to read (supports .gz; defaults to stdin)"
+  - name: compare
+    summary: compare two large alignment files (PAF or MUMmer .delta) using hash sharding
+    arguments:
+      - "<file-a> - first alignment file (PAF or .delta; supports .gz or '-')"
+      - "<file-b> - second alignment file (PAF or .delta; supports .gz or '-')"
   - name: stats
     summary: compute summary statistics for a PAF file
     arguments:
@@ -39,6 +45,9 @@ func createCLI(in io.Reader, out, errOut io.Writer) *subcmd.CommandSetYAML {
 
 	acmd := &aniCommand{in: in, out: out}
 	cli.Set("ani").MustRunner(acmd.run, &aniFlags{})
+
+	ccmd := &compareCommand{in: in, out: out}
+	cli.Set("compare").MustRunner(ccmd.run, &cliutil.AlignCompareFlags{})
 
 	scmd := &statsCommand{in: in, out: out}
 	cli.Set("stats").MustRunner(scmd.run, &statsFlags{})

@@ -461,3 +461,87 @@ func TestLookupRCStrandAndFilterWrapRegressions(t *testing.T) {
 		t.Fatalf("expected failed filter not to create output file %q", outPath)
 	}
 }
+
+func TestListCLI(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	gzPath := writeTestFile(t, dir, "in.fa.gz", testFASTAData, true)
+
+	// Default lists sequence IDs only.
+	got, err := runFasta(ctx, "", "list", gzPath)
+	if err != nil {
+		t.Fatalf("list ids failed: %v", err)
+	}
+	if want := "chr1\nchr2\ncontig3\n"; got != want {
+		t.Fatalf("list default mismatch:\n got: %q\nwant: %q", got, want)
+	}
+
+	// TSV with selected fields and sorting.
+	got, err = runFasta(ctx, "", "list", "--fields=id,len,desc,gc,n-count,soft-masked", "--sort=len-desc", "--format=tsv", gzPath)
+	if err != nil {
+		t.Fatalf("list tsv failed: %v", err)
+	}
+	wantTSV := strings.Join([]string{
+		"id\tlen\tdesc\tgc\tn-count\tsoft-masked",
+		"chr1\t12\thuman chr1\t0.6667\t0\t4",
+		"contig3\t8\twith_ns\t0.5000\t4\t0",
+		"chr2\t4\tshort\t0.5000\t0\t0",
+		"",
+	}, "\n")
+	if got != wantTSV {
+		t.Fatalf("list tsv mismatch:\n got:\n%s\nwant:\n%s", got, wantTSV)
+	}
+
+	// JSON output with --expr and --fields=id,len,n-count preserves explicit zero n_count.
+	got, err = runFasta(ctx, "", "list", "--fields=id,len,n-count", "--expr=len=>=8", "--format=json", gzPath)
+	if err != nil {
+		t.Fatalf("list json failed: %v", err)
+	}
+	var rows []listJSONRow
+	if err := json.Unmarshal([]byte(got), &rows); err != nil {
+		t.Fatalf("unmarshal list json: %v\nraw:\n%s", err, got)
+	}
+	if len(rows) != 2 || *rows[0].ID != "chr1" || *rows[0].NCount != 0 || rows[0].Desc != nil || *rows[1].NCount != 4 {
+		t.Fatalf("unexpected JSON rows: %+v", rows)
+	}
+
+	// --fields=all and --uppercase.
+	got, err = runFasta(ctx, "", "list", "--fields=all,seq", "--uppercase", "--expr=id=chr1", "--format=tsv", gzPath)
+	if err != nil {
+		t.Fatalf("list all+seq failed: %v", err)
+	}
+	if !strings.Contains(got, "chr1\t12\thuman chr1\t0.6667\t0\t0.0000\t0\t0\tACGTACGTGGCC") {
+		t.Fatalf("unexpected all+seq output:\n%s", got)
+	}
+}
+
+func TestListFIDXAndErrors(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	inPath := writeTestFile(t, dir, "in.fa", testFASTAData, false)
+	idxPath := filepath.Join(dir, "in.fidx")
+	if _, err := runFasta(ctx, "", "index", "--mode=id", "--output="+idxPath, inPath); err != nil {
+		t.Fatalf("index failed: %v", err)
+	}
+
+	// .fidx supports id, len, desc and --fields=all (expands to id,len,desc).
+	got, err := runFasta(ctx, "", "list", "--fields=all", "--sort=id", "--format=tsv", idxPath)
+	if err != nil {
+		t.Fatalf("list .fidx failed: %v", err)
+	}
+	want := "id\tlen\tdesc\nchr1\t12\thuman chr1\nchr2\t4\tshort\ncontig3\t8\twith_ns\n"
+	if got != want {
+		t.Fatalf("list .fidx mismatch:\n got:\n%s\nwant:\n%s", got, want)
+	}
+
+	// Sequence-only fields or --expr on .fidx fail with clear errors.
+	if _, err := runFasta(ctx, "", "list", "--fields=id,gc", idxPath); err == nil {
+		t.Fatal("expected error requesting gc from .fidx")
+	}
+	if _, err := runFasta(ctx, "", "list", "--expr=len=>0", idxPath); err == nil {
+		t.Fatal("expected error passing --expr with .fidx")
+	}
+	if _, err := runFasta(ctx, "", "list", "--fields=bogus", inPath); err == nil {
+		t.Fatal("expected error for unknown field")
+	}
+}

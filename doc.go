@@ -10,15 +10,20 @@
 //     boolean filtering, and binary FM/k-mer/ID indexes (.fidx).
 //   - formats/paf and formats/paf/ani: PAF alignment parser, statistics,
 //     boolean filtering, and pairwise ANI computation (paf2ani / MUMmer delta-filter).
+//   - formats/delta: MUMmer .delta parser, writer, PAF converter, boolean
+//     filtering, statistics, and pairwise ANI computation.
 //   - formats/ani: parser, normalizer, filter, and statistics for ANI tables
-//     (fastANI, skani, BLAST, MUMmer, Mash, sourmash).
+//     (fastANI, skani, BLAST, MUMmer, Mash, sourmash, paf ani TSV).
+//   - formats/compare: sharded comparison for large ANI tables and raw alignment
+//     streams (PAF and MUMmer .delta).
 //   - formats/graphml and formats/graphml/index: streaming GraphML parser, XML
 //     writer, boolean filtering, aggregate topology/cluster statistics, binary
 //     indexes (.gidx), and FASTA index cross-referencing.
 //
 // Command-line tools live under cmd/:
-//   - cmd/fasta: fasta filter, stats, index, lookup, operands
-//   - cmd/paf: paf filter, ani, stats, operands
-//   - cmd/ani: ani filter, stats, operands
+//   - cmd/fasta: fasta list, filter, stats, index, lookup, operands
+//   - cmd/paf: paf filter, ani, compare, stats, operands
+//   - cmd/delta: delta filter, topaf, ani, compare, stats, operands
+//   - cmd/ani: ani filter, compare, stats, operands
 //   - cmd/graphml: graphml index, filter, stats, clusters, members, items, neighbors, operands
 package bio

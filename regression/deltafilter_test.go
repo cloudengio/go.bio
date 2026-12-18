@@ -63,6 +63,45 @@ func alignmentKey(rec paf.T) string {
 		rec.Strand, rec.TargetName, rec.TargetStart, rec.TargetEnd, rec.ResidueMatches, rec.AlignmentBlockLength)
 }
 
+// nucmerDelta runs nucmer --maxmatch on the input of deltaFilterInput and
+// returns the directory it ran in and the path of its .delta output.
+func nucmerDelta(t *testing.T) (dir, deltaPath string) {
+	t.Helper()
+	dir = t.TempDir()
+	ref, qry := deltaFilterInput(t, dir)
+	runTool(t, dir, "nucmer", "--maxmatch", "-p", "out", ref, qry)
+	return dir, filepath.Join(dir, "out.delta")
+}
+
+// deltaFilterCase is a delta-filter -q -r configuration and the equivalent
+// options for the delta filter with mummer scoring.
+type deltaFilterCase struct {
+	name string
+	args []string
+	opts []pafani.Option
+}
+
+var deltaFilterCases = []deltaFilterCase{
+	{"default", nil, nil},
+	{"max-overlap-0", []string{"-o", "0"}, []pafani.Option{pafani.WithMaxOverlap(0)}},
+	{"epsilon-5", []string{"-e", "5"}, []pafani.Option{pafani.WithEpsilon(5)}},
+	{"epsilon-90", []string{"-e", "90"}, []pafani.Option{pafani.WithEpsilon(90)}},
+}
+
+// mummerOptions returns the options for the delta filter with mummer
+// scoring that correspond to tc.
+func (tc deltaFilterCase) mummerOptions() []pafani.Option {
+	return append([]pafani.Option{pafani.WithScoring(pafani.ScoringMUMmer)}, tc.opts...)
+}
+
+// run runs delta-filter -q -r with tc's arguments on deltaPath and returns
+// the path of its output.
+func (tc deltaFilterCase) run(t *testing.T, dir, deltaPath string) string {
+	t.Helper()
+	args := append([]string{"-q", "-r"}, tc.args...)
+	return runToolTo(t, dir, tc.name+".delta", "delta-filter", append(args, deltaPath)...)
+}
+
 // TestDeltaFilterVsMUMmer compares the alignments kept by the delta filter
 // with mummer scoring against those kept by MUMmer's delta-filter -q -r,
 // both given nucmer's alignments, converted to PAF by paftools.js
@@ -70,28 +109,15 @@ func alignmentKey(rec paf.T) string {
 func TestDeltaFilterVsMUMmer(t *testing.T) {
 	requireTools(t, "nucmer", "delta-filter", "paftools.js")
 	ctx := context.Background()
-	dir := t.TempDir()
-	ref, qry := deltaFilterInput(t, dir)
-	runTool(t, dir, "nucmer", "--maxmatch", "-p", "out", ref, qry)
-	delta := filepath.Join(dir, "out.delta")
+	dir, delta := nucmerDelta(t)
 	all := readPAF(t, runToolTo(t, dir, "all.paf", "paftools.js", "delta2paf", delta))
 	if len(all) < 20 {
 		t.Fatalf("nucmer produced only %d alignments", len(all))
 	}
 
-	for _, tc := range []struct {
-		name string
-		args []string
-		opts []pafani.Option
-	}{
-		{"default", nil, nil},
-		{"max-overlap-0", []string{"-o", "0"}, []pafani.Option{pafani.WithMaxOverlap(0)}},
-		{"epsilon-5", []string{"-e", "5"}, []pafani.Option{pafani.WithEpsilon(5)}},
-		{"epsilon-90", []string{"-e", "90"}, []pafani.Option{pafani.WithEpsilon(90)}},
-	} {
+	for _, tc := range deltaFilterCases {
 		t.Run(tc.name, func(t *testing.T) {
-			args := append([]string{"-q", "-r"}, tc.args...)
-			filtered := runToolTo(t, dir, tc.name+".delta", "delta-filter", append(args, delta)...)
+			filtered := tc.run(t, dir, delta)
 			var want []string
 			for _, rec := range readPAF(t, runToolTo(t, dir, tc.name+".paf", "paftools.js", "delta2paf", filtered)) {
 				want = append(want, alignmentKey(rec))
@@ -100,8 +126,7 @@ func TestDeltaFilterVsMUMmer(t *testing.T) {
 				t.Fatalf("delta-filter kept %d of %d alignments; the test needs it to drop some", len(want), len(all))
 			}
 
-			opts := append([]pafani.Option{pafani.WithScoring(pafani.ScoringMUMmer), pafani.WithUseDivergence(false)}, tc.opts...)
-			kept, err := pafani.DeltaFilter(ctx, all, opts...)
+			kept, err := pafani.DeltaFilter(ctx, all, append(tc.mummerOptions(), pafani.WithUseDivergence(false))...)
 			if err != nil {
 				t.Fatal(err)
 			}

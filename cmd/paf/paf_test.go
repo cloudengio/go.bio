@@ -17,6 +17,7 @@ import (
 
 	"cloudeng.io/bio/cmd/internal/cliutil"
 	"cloudeng.io/bio/formats/ani"
+	"cloudeng.io/bio/formats/compare"
 	"cloudeng.io/bio/formats/fasta/index"
 	pafani "cloudeng.io/bio/formats/paf/ani"
 )
@@ -426,5 +427,33 @@ func TestANICLIFormatsAndErrors(t *testing.T) {
 		if err := createCLI(strings.NewReader(""), &out, &errOut).DispatchWithArgs(ctx, "paf", args...); err == nil {
 			t.Errorf("%v: expected an error", args)
 		}
+	}
+}
+
+func TestCompareCLI(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	pafPath := writeTestFile(t, dir, "a.paf.gz", "q1\t500\t0\t200\t+\tref1\t1000\t0\t200\t198\t200\t60\n", true)
+	deltaPath := writeTestFile(t, dir, "b.delta", "r.fa q.fa\nNUCMER\n>ref1 q1 1000 500\n1 200 1 200 2 2 0\n0\n", false)
+	pairsPath := filepath.Join(dir, "pairs.tsv")
+
+	var out, errOut bytes.Buffer
+	cli := createCLI(strings.NewReader(""), &out, &errOut)
+	if err := cli.DispatchWithArgs(ctx, "paf", "compare", "--format=json", "--shards=4", "--pairs-out="+pairsPath, pafPath, deltaPath); err != nil {
+		t.Fatalf("paf compare failed: %v (stderr: %s)", err, errOut.String())
+	}
+	var res compare.AlignResult
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal paf compare json: %v\nraw:\n%s", err, out.String())
+	}
+	if res.FormatA != compare.AlignFormatPAF || res.FormatB != compare.AlignFormatDelta || res.SharedPairs != 1 || res.GlobalQueryJaccard != 1.0 {
+		t.Fatalf("unexpected paf compare result: %+v", res)
+	}
+	pairsBytes, err := os.ReadFile(pairsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(pairsBytes), "reference\tquery\t") || !strings.Contains(string(pairsBytes), "ref1\tq1\t") {
+		t.Fatalf("unexpected pairs TSV:\n%s", pairsBytes)
 	}
 }

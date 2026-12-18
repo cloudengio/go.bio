@@ -56,30 +56,37 @@ func TestMain(m *testing.M) {
 // toolSpec describes a reference tool: the conda package in
 // environment.yml that provides it, and how to obtain its version.
 type toolSpec struct {
-	pkg  string         // empty for tools that are not pinned, such as awk
-	args []string       // arguments that print the version
-	re   *regexp.Regexp // extracts the version as its first group
+	pkg   string                   // empty for tools that are not pinned, such as awk
+	args  []string                 // arguments that print the version
+	re    *regexp.Regexp           // extracts the version as its first group
+	check func(path string) string // optional; describes why the tool at path cannot be used
 }
 
 var versionRE = regexp.MustCompile(`(\d+(?:\.\d+)+)`)
 
 var toolSpecs = map[string]toolSpec{
-	"seqkit":      {"seqkit", []string{"version"}, versionRE},
-	"samtools":    {"samtools", []string{"--version"}, versionRE},
-	"jellyfish":   {"kmer-jellyfish", []string{"--version"}, versionRE},
-	"minimap2":    {"minimap2", []string{"--version"}, versionRE},
-	"paftools.js": {"minimap2", []string{"version"}, versionRE},
-	"k8":          {"k8", []string{"-v"}, regexp.MustCompile(`k8: (\d+(?:\.\d+)+)`)},
-	"fastANI":     {"fastani", []string{"--version"}, versionRE},
-	"skani":       {"skani", []string{"--version"}, versionRE},
-	"mash":        {"mash", []string{"--version"}, versionRE},
-	"sourmash":    {"sourmash", []string{"--version"}, versionRE},
-	"nucmer":      {"mummer4", []string{"--version"}, versionRE},
+	"seqkit":      {"seqkit", []string{"version"}, versionRE, nil},
+	"samtools":    {"samtools", []string{"--version"}, versionRE, nil},
+	"jellyfish":   {"kmer-jellyfish", []string{"--version"}, versionRE, nil},
+	"minimap2":    {"minimap2", []string{"--version"}, versionRE, nil},
+	"paftools.js": {"minimap2", []string{"version"}, versionRE, nil},
+	"k8":          {"k8", []string{"-v"}, regexp.MustCompile(`k8: (\d+(?:\.\d+)+)`), nil},
+	"fastANI":     {"fastani", []string{"--version"}, versionRE, nil},
+	"skani":       {"skani", []string{"--version"}, versionRE, nil},
+	"mash":        {"mash", []string{"--version"}, versionRE, nil},
+	"sourmash":    {"sourmash", []string{"--version"}, versionRE, nil},
+	"nucmer":      {"mummer4", []string{"--version"}, versionRE, nil},
 	// delta-filter has no version option; it is part of mummer4, whose
 	// version is checked by nucmer's entry, so tests require both.
 	"delta-filter": {},
-	"awk":          {},
-	"python3":      {"python", []string{"--version"}, regexp.MustCompile(`Python (\d+\.\d+)`)},
+	// promer reports its own version, 3.07, rather than mummer4's, and
+	// needs the install paths that fix-env.sh substitutes.
+	"promer": {check: checkPromer},
+	// show-coords has no version option; like delta-filter it is part of
+	// mummer4.
+	"show-coords": {},
+	"awk":         {},
+	"python3":     {"python", []string{"--version"}, regexp.MustCompile(`Python (\d+\.\d+)`), nil},
 }
 
 // pinnedVersions returns the package versions pinned in environment.yml.
@@ -117,12 +124,18 @@ func checkTool(name string) string {
 		return v.(string)
 	}
 	problem := func() string {
-		if _, err := exec.LookPath(name); err != nil {
+		path, err := exec.LookPath(name)
+		if err != nil {
 			return name + " not found"
 		}
 		spec, ok := toolSpecs[name]
 		if !ok {
 			return name + " has no entry in toolSpecs"
+		}
+		if spec.check != nil {
+			if p := spec.check(path); p != "" {
+				return p
+			}
 		}
 		if spec.pkg == "" || os.Getenv(envAnyVersion) != "" {
 			return ""
@@ -139,6 +152,20 @@ func checkTool(name string) string {
 	}()
 	toolChecks.Store(name, problem)
 	return problem
+}
+
+// checkPromer reports whether the promer script at path still has the
+// install path placeholders that bioconda's mummer4 4.0.1 package leaves in
+// it, which make promer fail as soon as it runs.
+func checkPromer(path string) string {
+	script, err := os.ReadFile(path)
+	if err != nil {
+		return err.Error()
+	}
+	if bytes.Contains(script, []byte("'@BIN_DIR'")) || bytes.Contains(script, []byte("'@LIBEXEC_DIR'")) {
+		return path + " has unsubstituted install paths; run regression/fix-env.sh <environment-prefix>"
+	}
+	return ""
 }
 
 // toolsRequired reports whether missing tools fail the tests rather than

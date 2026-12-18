@@ -9,6 +9,13 @@ signal-handling, filtering and output-format helpers for cmd/paf and
 cmd/ani.
 
 ## Functions
+### Func BuildANIOptions
+```go
+func BuildANIOptions(ctx context.Context, af *ANIFlags) ([]pafani.Option, error)
+```
+BuildANIOptions converts af into [pafani.Option] values (excluding filter
+expressions, which depend on the alignment format).
+
 ### Func CheckDistinct
 ```go
 func CheckDistinct(inPath, outPath string) error
@@ -75,6 +82,24 @@ parsing; caller-owned inputs (defaultIn) and non-regular files are not
 prefetched because a stalled producer cannot safely be interrupted on early
 close.
 
+### Func OpenTwoInputsAndOutputs
+```go
+func OpenTwoInputsAndOutputs(defaultIn io.Reader, defaultOut io.Writer, args []string, outPath, pairsOut string,
+	fn func(inA, inB io.Reader, out io.Writer, pairsOut *bufio.Writer) error,
+) (err error)
+```
+OpenTwoInputsAndOutputs opens two inputs named in args (supporting '-'
+for one stdin input and transparent gzip detection), checks output path
+distinctness against both inputs and an optional pairsOut path, creates
+atomic writers when file paths are given, and commits them cleanly.
+
+### Func RunAlignCompare
+```go
+func RunAlignCompare(ctx context.Context, defaultIn io.Reader, defaultOut io.Writer, cf *AlignCompareFlags, args []string) error
+```
+RunAlignCompare executes a sharded comparison of two raw alignment files
+(PAF and/or MUMmer .delta).
+
 ### Func WithIO
 ```go
 func WithIO(defaultIn io.Reader, defaultOut io.Writer, args []string, outPath string, fn func(in io.Reader, out io.Writer) error) (err error)
@@ -85,6 +110,12 @@ is detected from its magic number. A file output is written to a temporary
 file that is renamed into place only if fn succeeds, so that a failure never
 leaves a partial or truncated output.
 
+### Func WriteANIResults
+```go
+func WriteANIResults(out io.Writer, results []pafani.Result, format ANIOutputFormat) error
+```
+WriteANIResults formats results to out according to format.
+
 ### Func WriteJSON
 ```go
 func WriteJSON(out io.Writer, v any) error
@@ -94,6 +125,152 @@ WriteJSON writes v to out as indented JSON.
 
 
 ## Types
+### Type ANIFlags
+```go
+type ANIFlags struct {
+	Fasta         string                      `subcmd:"fasta,,'optional sequence length or index file (.fidx, .fai, .len, or plain/gzipped FASTA)'"`
+	Expr          string                      `subcmd:"expr,,optional boolean filter expression applied before computing ANI"`
+	MinCoverage   float64                     `subcmd:"min-coverage,0.0,'minimum unique query coverage in [0, 1] to emit a pair'"`
+	MinIdentity   float64                     `subcmd:"min-identity,0.0,'minimum local identity in [0, 1] to emit a pair'"`
+	DeltaFilter   bool                        `subcmd:"delta-filter,true,apply MUMmer delta-filter -q -r (1-to-1 LIS block filtering) per pair"`
+	Scoring       flags.Enum[ANIScoringFlag]  `subcmd:"scoring,paf2ani,'delta filter scoring: paf2ani (each pair separately, as MobMess paf2ani) or mummer (each sequence, as MUMmer delta-filter -q -r)'"`
+	Ties          flags.Enum[ANITiesFlag]     `subcmd:"ties,ordered,'how the delta filter breaks ties: ordered (deterministic), random (as delta-filter; see --seed), or input (by input order, as paf2ani with one thread)'"`
+	Seed          uint64                      `subcmd:"seed,1,seed for --ties=random"`
+	MaxOverlap    float64                     `subcmd:"max-overlap,100,'maximum overlap of chained alignments, as a percentage of either, for --scoring=mummer (delta-filter -o)'"`
+	Epsilon       float64                     `subcmd:"epsilon,-1,'score difference, as a percentage, within which chains are equivalent for --scoring=mummer (delta-filter -e); negative keeps one best chain, otherwise all equivalent chains are kept'"`
+	SelfDiagonals bool                        `subcmd:"self-diagonals,true,emit missing 1.0 self-diagonals when --fasta is provided"`
+	Threads       int                         `subcmd:"threads,0,number of worker goroutines (defaults to CPU count)"`
+	Format        flags.Enum[ANIOutputFormat] `subcmd:"format,tsv,'output format: tsv (reference, query, C, I_local, I_global), ani, or json'"`
+	Output        string                      `subcmd:"output,,output file path (defaults to stdout)"`
+}
+```
+ANIFlags holds the CLI flags shared between pairwise ANI commands (`paf ani`
+and `delta ani`). Callers apply their own format-specific filter parser to
+Expr.
+
+### Methods
+
+```go
+func (af *ANIFlags) Validate() error
+```
+Validate checks ANI flag bounds and ensures Output does not collide with
+Fasta.
+
+
+
+
+### Type ANIOutputFormat
+```go
+type ANIOutputFormat string
+```
+ANIOutputFormat identifies the output format for pairwise ANI commands.
+
+### Constants
+### ANIFormatTSV, ANIFormatANI, ANIFormatJSON
+```go
+const (
+	// ANIFormatTSV writes tab-separated reference, query, C, I_local, I_global rows.
+	ANIFormatTSV ANIOutputFormat = "tsv"
+	// ANIFormatANI writes 4-column query, reference, ANI percentage, covered fraction rows.
+	ANIFormatANI ANIOutputFormat = "ani"
+	// ANIFormatJSON writes a JSON array of [pafani.Result] values.
+	ANIFormatJSON ANIOutputFormat = "json"
+)
+```
+
+
+
+### Methods
+
+```go
+func (ANIOutputFormat) EnumValues() map[string]ANIOutputFormat
+```
+EnumValues implements [flags.EnumValue].
+
+
+
+
+### Type ANIScoringFlag
+```go
+type ANIScoringFlag pafani.Scoring
+```
+ANIScoringFlag adapts [pafani.Scoring] for [flags.Enum].
+
+### Methods
+
+```go
+func (ANIScoringFlag) EnumValues() map[string]ANIScoringFlag
+```
+EnumValues implements [flags.EnumValue].
+
+
+
+
+### Type ANITiesFlag
+```go
+type ANITiesFlag pafani.TieBreak
+```
+ANITiesFlag adapts [pafani.TieBreak] for [flags.Enum].
+
+### Methods
+
+```go
+func (ANITiesFlag) EnumValues() map[string]ANITiesFlag
+```
+EnumValues implements [flags.EnumValue].
+
+
+
+
+### Type AlignCompareFlags
+```go
+type AlignCompareFlags struct {
+	FormatA   flags.Enum[AlignFormatFlag] `subcmd:"format-a,auto,'format of first input: auto, paf, or delta'"`
+	FormatB   flags.Enum[AlignFormatFlag] `subcmd:"format-b,auto,'format of second input: auto, paf, or delta'"`
+	Expr      string                      `subcmd:"expr,,optional boolean filter expression applied to both inputs"`
+	ExprA     string                      `subcmd:"expr-a,,optional boolean filter expression for first input (overrides --expr)"`
+	ExprB     string                      `subcmd:"expr-b,,optional boolean filter expression for second input (overrides --expr)"`
+	UseDv     bool                        `subcmd:"use-dv,true,use minimap2 de:f: or dv:f: divergence tag on PAF inputs when present"`
+	CovThresh float64                     `subcmd:"cov-threshold,0.05,'absolute coverage difference threshold in [0, 1] counted in summary'"`
+	IDThresh  float64                     `subcmd:"id-threshold,0.01,'absolute identity difference threshold in [0, 1] counted in summary'"`
+	MinBases  int64                       `subcmd:"min-bases,0,minimum union base span for reporting top disagreement outliers"`
+	Shards    int                         `subcmd:"shards,64,'number of hash-partitioned temporary shard buckets (1 disables disk sharding)'"`
+	TempDir   string                      `subcmd:"temp-dir,,directory for temporary shard files (defaults to system temp dir)"`
+	Threads   int                         `subcmd:"threads,0,number of worker goroutines (defaults to CPU count)"`
+	Top       int                         `subcmd:"top,20,number of top disagreement pairs to report"`
+	PairsOut  string                      `subcmd:"pairs-out,,optional TSV file path to write per-pair comparison metrics"`
+	Format    flags.Enum[OutputFormat]    `subcmd:"format,text,output format: text or json"`
+	Output    string                      `subcmd:"output,,output file path (defaults to stdout)"`
+}
+```
+AlignCompareFlags holds CLI flags for `paf compare` and `delta compare`.
+
+### Methods
+
+```go
+func (cf *AlignCompareFlags) Validate() error
+```
+Validate checks bounds on AlignCompareFlags.
+
+
+
+
+### Type AlignFormatFlag
+```go
+type AlignFormatFlag compare.AlignFormat
+```
+AlignFormatFlag adapts [compare.AlignFormat] for [flags.Enum].
+
+### Methods
+
+```go
+func (AlignFormatFlag) EnumValues() map[string]AlignFormatFlag
+```
+EnumValues implements [flags.EnumValue].
+
+
+
+
 ### Type Filter
 ```go
 type Filter[R any] struct {

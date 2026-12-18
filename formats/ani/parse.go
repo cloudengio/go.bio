@@ -74,6 +74,7 @@ type lineParser struct {
 	delim     byte
 	hasHeader bool
 	aniScale  float64 // multiplier applied to header-driven ANI values
+	afScale   float64 // multiplier applied to header-driven alignment fractions
 	roles     []colRole
 	intern    *textstream.Interner
 	fields    [][]byte // reused by splitFields
@@ -81,7 +82,7 @@ type lineParser struct {
 }
 
 func newLineParser(format Format, in *textstream.Interner) *lineParser {
-	p := &lineParser{format: format, intern: in}
+	p := &lineParser{format: format, aniScale: 1, afScale: 1, intern: in}
 	if format != FormatAuto {
 		p.configureFormat(format)
 	}
@@ -92,6 +93,7 @@ func (p *lineParser) configureFormat(f Format) {
 	p.format = f
 	p.delim = '\t'
 	p.aniScale = 1
+	p.afScale = 1
 	if f == FormatSourmash {
 		// sourmash always reports ANI as a fraction in [0, 1].
 		p.delim = ','
@@ -191,9 +193,11 @@ func (p *lineParser) parseHeader(line []byte) error {
 	}
 	p.hasHeader = true
 	p.roles = make([]colRole, len(cols))
-	var hasQuery, hasRef, hasMetric, hasANI bool
+	var hasQuery, hasRef, hasMetric, hasANI, hasFractionCols bool
 	for i, c := range cols {
-		role := classifyHeaderCol(p.format, strings.ToLower(string(bytes.TrimSpace(c))))
+		colName := strings.ToLower(string(bytes.TrimSpace(c)))
+		hasFractionCols = hasFractionCols || isFractionHeaderCol(colName)
+		role := classifyHeaderCol(p.format, colName)
 		p.roles[i] = role
 		switch role {
 		case colQuery, colQueryName:
@@ -206,19 +210,41 @@ func (p *lineParser) parseHeader(line []byte) error {
 			hasMetric = true
 		}
 	}
-	for i, role := range p.roles {
-		if role == colANIAlt {
-			if hasANI {
-				p.roles[i] = colIgnore
-			} else {
-				p.roles[i] = colANI
-			}
-		}
-	}
+	p.applyFractionHeaderScale(hasFractionCols)
+	resolveAltANICols(p.roles, hasANI)
 	if !hasQuery || !hasRef || !hasMetric {
 		return fmt.Errorf("%w: %s header is missing a query, reference, or ANI/distance column", ErrInvalidHeader, p.format)
 	}
 	return nil
+}
+
+func isFractionHeaderCol(colName string) bool {
+	return colName == "c" || colName == "i_local" || colName == "i_global"
+}
+
+func (p *lineParser) applyFractionHeaderScale(hasFractionCols bool) {
+	if !hasFractionCols {
+		return
+	}
+	// paf/delta ani TSV outputs C, I_local, and I_global as fractions in [0, 1].
+	p.aniScale = 100
+	p.afScale = 100
+	if p.format == FormatBLAST {
+		p.format = FormatMUMmer
+	}
+}
+
+func resolveAltANICols(roles []colRole, hasANI bool) {
+	for i, role := range roles {
+		if role != colANIAlt {
+			continue
+		}
+		if hasANI {
+			roles[i] = colIgnore
+		} else {
+			roles[i] = colANI
+		}
+	}
 }
 
 // headerRoles maps lower-cased header column names to their roles; any
@@ -229,10 +255,12 @@ var headerRoles = map[string]colRole{
 	"query_name": colQueryName,
 	"ref_name":   colRefName, "name": colRefName,
 	"ani": colANI, "ani1->2": colANI, "anim": colANI, "anib": colANI, "identity": colANI,
+	"i_local":             colANI,
 	"percentage_identity": colANI, "average_containment_ani": colANI,
 	"match_containment_ani": colANIAlt,
 	"ani2->1":               colANI2,
 	"align_fraction_query":  colAFQuery, "af1->2": colAFQuery, "query_coverage": colAFQuery, "qcov": colAFQuery,
+	"c":                  colAFQuery,
 	"align_fraction_ref": colAFRef, "af2->1": colAFRef, "ref_coverage": colAFRef, "rcov": colAFRef, "af": colAFRef,
 	"aligned_fragments": colAlignedFr, "bidirectional_fragments": colAlignedFr, "fragments": colAlignedFr,
 	"total_fragments": colTotalFr, "total_query_fragments": colTotalFr,
@@ -317,6 +345,7 @@ func (p *lineParser) finalizeRoleRecord(rec T, st roleState) (T, error) {
 		rec.ANI *= p.aniScale
 		rec.Metrics |= MetricANI
 	}
+	p.scaleAlignmentFractions(&rec)
 	hasANI, hasDist := rec.Metrics.Has(MetricANI), rec.Metrics.Has(MetricDistance)
 	switch {
 	case hasANI && !hasDist:
@@ -327,6 +356,18 @@ func (p *lineParser) finalizeRoleRecord(rec T, st roleState) (T, error) {
 		rec.Metrics |= MetricANI
 	}
 	return rec, nil
+}
+
+func (p *lineParser) scaleAlignmentFractions(rec *T) {
+	if p.afScale == 1 {
+		return
+	}
+	if rec.Metrics.Has(MetricAlignFractionQuery) {
+		rec.AlignFractionQuery *= p.afScale
+	}
+	if rec.Metrics.Has(MetricAlignFractionRef) {
+		rec.AlignFractionRef *= p.afScale
+	}
 }
 
 func distanceFromANI(ani float64) float64 { return max(0, 1-ani/100) }
