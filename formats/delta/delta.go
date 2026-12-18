@@ -100,34 +100,38 @@ type T struct {
 	Deltas      []int64
 	Program     Program
 
-	// qInsertions caches count(d < 0) computed while parsing so that
-	// AlignmentBlockLength remains exact even when WithSkipDeltas omits Deltas.
-	qInsertions int64
-	hasQIns     bool
+	// qInsertions and rDeletions cache count(d < 0) and count(d > 0)
+	// computed while parsing so that AlignmentBlockLength remains exact even
+	// when WithSkipDeltas omits Deltas.
+	qInsertions    int64
+	rDeletions     int64
+	hasIndelCounts bool
 }
 
-func (t T) queryInsertions() int64 {
-	if t.hasQIns {
-		return t.qInsertions
+func (t T) indelCounts() (qIns, rDel int64) {
+	if t.hasIndelCounts {
+		return t.qInsertions, t.rDeletions
 	}
-	var ins int64
 	for _, d := range t.Deltas {
 		if d < 0 {
-			ins++
+			qIns++
+		} else if d > 0 {
+			rDel++
 		}
 	}
-	return ins
+	return qIns, rDel
 }
 
 // AlignmentBlockLength returns the total number of alignment columns (matches,
 // mismatches, and indels) spanned by the block.
 func (t T) AlignmentBlockLength() int64 {
-	span := t.RefEnd - t.RefStart
-	qIns := t.queryInsertions()
+	rSpan := t.RefEnd - t.RefStart
+	qIns, rDel := t.indelCounts()
 	if t.Program == ProgramPROMER {
-		return span + 3*qIns
+		return rSpan + 3*qIns
 	}
-	return span + qIns
+	qSpan := t.QueryEnd - t.QueryStart
+	return max(rSpan+qIns, qSpan+rDel)
 }
 
 // ResidueMatches returns the estimated number of identical residues/bases
@@ -500,21 +504,21 @@ func parseBlockHeader(line []byte, g groupHeader, prog Program, scratch [][]byte
 		strand = '-'
 	}
 	return T{
-		RefName:     g.refName,
-		RefLength:   g.refLen,
-		RefStart:    rStart,
-		RefEnd:      rEnd,
-		QueryName:   g.queryName,
-		QueryLength: g.queryLen,
-		QueryStart:  qStart,
-		QueryEnd:    qEnd,
-		Strand:      strand,
-		RefReversed: vals[0] > vals[1],
-		Errors:      vals[4],
-		SimErrors:   vals[5],
-		StopCodons:  vals[6],
-		Program:     prog,
-		hasQIns:     true,
+		RefName:        g.refName,
+		RefLength:      g.refLen,
+		RefStart:       rStart,
+		RefEnd:         rEnd,
+		QueryName:      g.queryName,
+		QueryLength:    g.queryLen,
+		QueryStart:     qStart,
+		QueryEnd:       qEnd,
+		Strand:         strand,
+		RefReversed:    vals[0] > vals[1],
+		Errors:         vals[4],
+		SimErrors:      vals[5],
+		StopCodons:     vals[6],
+		Program:        prog,
+		hasIndelCounts: true,
 	}, fields, nil
 }
 
@@ -587,8 +591,8 @@ func parseSignedInt64(b []byte) (int64, error) {
 	return int64(n), nil
 }
 
-func finalizeBlockDeltas(rec *T, x, y int64) error {
-	if rec.Program != ProgramPROMER {
+func finalizeBlockDeltas(rec *T, x, y int64, strict bool) error {
+	if strict && rec.Program != ProgramPROMER {
 		remR := (rec.RefEnd - rec.RefStart) - x
 		remQ := (rec.QueryEnd - rec.QueryStart) - y
 		if remR != remQ || remR < 0 {

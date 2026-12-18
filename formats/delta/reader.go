@@ -31,6 +31,7 @@ type options struct {
 	streamutil.ReaderOptions
 	internCapacity int
 	skipDeltas     bool
+	strictDeltas   bool
 }
 
 func defaultOptions() options {
@@ -88,11 +89,23 @@ func WithBufferSize(n int) Option {
 
 // WithSkipDeltas disables retaining the per-block Deltas slice in memory when
 // only coordinates, strand, errors, alignment length, and identity are needed.
-// The parser still validates delta steps and preserves exact alignment block
+// The parser still tracks indel counts and preserves exact alignment block
 // lengths.
 func WithSkipDeltas(skip bool) Option {
 	return func(o *options) {
 		o.skipDeltas = skip
+	}
+}
+
+// WithStrictDeltas enforces that cumulative delta steps in every NUCMER block
+// match both reference and query coordinate spans (matching paftools.js
+// delta2paf CIGAR validation). By default, mismatched trailing spans (which
+// nucmer can occasionally emit at sequence boundaries) are accepted by the
+// streaming parser and rejected only when building CIGARs via [T.AppendCIGAR]
+// or [T.ToPAF](true).
+func WithStrictDeltas(strict bool) Option {
+	return func(o *options) {
+		o.strictDeltas = strict
 	}
 }
 
@@ -114,6 +127,7 @@ type Reader struct {
 	scratch      [][]byte
 	intern       *textstream.Interner
 	skipDeltas   bool
+	strictDeltas bool
 	lineNum      int
 	hdr          Header
 	hdrDone      bool
@@ -134,10 +148,11 @@ func NewReader(r io.Reader, opts ...Option) *Reader {
 
 func newReader(r io.Reader, o options) *Reader {
 	return &Reader{
-		br:         bufio.NewReaderSize(r, o.BufferSize),
-		streamOpts: o.StreamOptions(),
-		intern:     textstream.NewInterner(o.internCapacity),
-		skipDeltas: o.skipDeltas,
+		br:           bufio.NewReaderSize(r, o.BufferSize),
+		streamOpts:   o.StreamOptions(),
+		intern:       textstream.NewInterner(o.internCapacity),
+		skipDeltas:   o.skipDeltas,
+		strictDeltas: o.strictDeltas,
 	}
 }
 
@@ -291,7 +306,7 @@ func (r *Reader) processDeltaStep(line []byte) (T, bool, error) {
 		if !r.skipDeltas && len(r.deltaScratch) > 0 {
 			r.cur.Deltas = r.deltaScratch
 		}
-		if err := finalizeBlockDeltas(&r.cur, r.x, r.y); err != nil {
+		if err := finalizeBlockDeltas(&r.cur, r.x, r.y, r.strictDeltas); err != nil {
 			return T{}, false, err
 		}
 		rec := r.cur
@@ -302,6 +317,7 @@ func (r *Reader) processDeltaStep(line []byte) (T, bool, error) {
 	if d > 0 {
 		r.x += d
 		r.y += d - 1
+		r.cur.rDeletions++
 	} else {
 		r.x += -d - 1
 		r.y += -d

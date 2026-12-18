@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"cloudeng.io/bio/formats/compare"
 	"cloudeng.io/bio/formats/delta"
 	pafani "cloudeng.io/bio/formats/paf/ani"
 )
@@ -187,5 +188,25 @@ func TestANICLI(t *testing.T) {
 	text := out.String()
 	if !strings.HasPrefix(text, pafani.TSVHeader) || !strings.Contains(text, "qry1\tqry1\t1.0000") {
 		t.Fatalf("unexpected TSV output:\n%s", text)
+	}
+}
+
+func TestCompareCLI(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	deltaPath := writeTestFile(t, dir, "a.delta", testDeltaData, false)
+	pafPath := writeTestFile(t, dir, "b.paf", "qry1\t500\t0\t200\t+\tref1\t1000\t0\t200\t197\t201\t60\n", false)
+
+	var out, errOut bytes.Buffer
+	cli := createCLI(strings.NewReader(""), &out, &errOut)
+	if err := cli.DispatchWithArgs(ctx, "delta", "compare", "--format=json", "--shards=4", deltaPath, pafPath); err != nil {
+		t.Fatalf("delta compare failed: %v (stderr: %s)", err, errOut.String())
+	}
+	var res compare.AlignResult
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal delta compare json: %v", err)
+	}
+	if res.FormatA != compare.AlignFormatDelta || res.FormatB != compare.AlignFormatPAF || res.SharedPairs != 1 || res.OnlyAPairs != 1 {
+		t.Fatalf("unexpected delta compare result: %+v", res)
 	}
 }

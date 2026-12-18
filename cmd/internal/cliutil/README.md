@@ -82,6 +82,24 @@ parsing; caller-owned inputs (defaultIn) and non-regular files are not
 prefetched because a stalled producer cannot safely be interrupted on early
 close.
 
+### Func OpenTwoInputsAndOutputs
+```go
+func OpenTwoInputsAndOutputs(defaultIn io.Reader, defaultOut io.Writer, args []string, outPath, pairsOut string,
+	fn func(inA, inB io.Reader, out io.Writer, pairsOut *bufio.Writer) error,
+) (err error)
+```
+OpenTwoInputsAndOutputs opens two inputs named in args (supporting '-'
+for one stdin input and transparent gzip detection), checks output path
+distinctness against both inputs and an optional pairsOut path, creates
+atomic writers when file paths are given, and commits them cleanly.
+
+### Func RunAlignCompare
+```go
+func RunAlignCompare(ctx context.Context, defaultIn io.Reader, defaultOut io.Writer, cf *AlignCompareFlags, args []string) error
+```
+RunAlignCompare executes a sharded comparison of two raw alignment files
+(PAF and/or MUMmer .delta).
+
 ### Func WithIO
 ```go
 func WithIO(defaultIn io.Reader, defaultOut io.Writer, args []string, outPath string, fn func(in io.Reader, out io.Writer) error) (err error)
@@ -198,6 +216,55 @@ ANITiesFlag adapts [pafani.TieBreak] for [flags.Enum].
 
 ```go
 func (ANITiesFlag) EnumValues() map[string]ANITiesFlag
+```
+EnumValues implements [flags.EnumValue].
+
+
+
+
+### Type AlignCompareFlags
+```go
+type AlignCompareFlags struct {
+	FormatA   flags.Enum[AlignFormatFlag] `subcmd:"format-a,auto,'format of first input: auto, paf, or delta'"`
+	FormatB   flags.Enum[AlignFormatFlag] `subcmd:"format-b,auto,'format of second input: auto, paf, or delta'"`
+	Expr      string                      `subcmd:"expr,,optional boolean filter expression applied to both inputs"`
+	ExprA     string                      `subcmd:"expr-a,,optional boolean filter expression for first input (overrides --expr)"`
+	ExprB     string                      `subcmd:"expr-b,,optional boolean filter expression for second input (overrides --expr)"`
+	UseDv     bool                        `subcmd:"use-dv,true,use minimap2 de:f: or dv:f: divergence tag on PAF inputs when present"`
+	CovThresh float64                     `subcmd:"cov-threshold,0.05,'absolute coverage difference threshold in [0, 1] counted in summary'"`
+	IDThresh  float64                     `subcmd:"id-threshold,0.01,'absolute identity difference threshold in [0, 1] counted in summary'"`
+	MinBases  int64                       `subcmd:"min-bases,0,minimum union base span for reporting top disagreement outliers"`
+	Shards    int                         `subcmd:"shards,64,'number of hash-partitioned temporary shard buckets (1 disables disk sharding)'"`
+	TempDir   string                      `subcmd:"temp-dir,,directory for temporary shard files (defaults to system temp dir)"`
+	Threads   int                         `subcmd:"threads,0,number of worker goroutines (defaults to CPU count)"`
+	Top       int                         `subcmd:"top,20,number of top disagreement pairs to report"`
+	PairsOut  string                      `subcmd:"pairs-out,,optional TSV file path to write per-pair comparison metrics"`
+	Format    flags.Enum[OutputFormat]    `subcmd:"format,text,output format: text or json"`
+	Output    string                      `subcmd:"output,,output file path (defaults to stdout)"`
+}
+```
+AlignCompareFlags holds CLI flags for `paf compare` and `delta compare`.
+
+### Methods
+
+```go
+func (cf *AlignCompareFlags) Validate() error
+```
+Validate checks bounds on AlignCompareFlags.
+
+
+
+
+### Type AlignFormatFlag
+```go
+type AlignFormatFlag compare.AlignFormat
+```
+AlignFormatFlag adapts [compare.AlignFormat] for [flags.Enum].
+
+### Methods
+
+```go
+func (AlignFormatFlag) EnumValues() map[string]AlignFormatFlag
 ```
 EnumValues implements [flags.EnumValue].
 

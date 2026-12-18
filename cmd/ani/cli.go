@@ -11,12 +11,17 @@ import (
 )
 
 const cmdSpecYAML = `name: ani
-summary: filter and compute statistics on ANI alignment files
+summary: filter, compare, and compute statistics on ANI alignment files
 commands:
   - name: filter
     summary: filter records in an ANI file using a boolean expression
     arguments:
       - "[file] - ANI file to read (supports .gz; defaults to stdin)"
+  - name: compare
+    summary: compare two ANI tables and summarize pair overlap and metric agreement
+    arguments:
+      - "<file-a> - first ANI file (supports .gz or '-')"
+      - "<file-b> - second ANI file (supports .gz or '-')"
   - name: stats
     summary: compute summary statistics for an ANI file
     arguments:
@@ -32,6 +37,9 @@ func createCLI(in io.Reader, out, errOut io.Writer) *subcmd.CommandSetYAML {
 	fcmd := &filterCommand{in: in, out: out}
 	cli.Set("filter").MustRunner(fcmd.run, &filterFlags{})
 	cli.Set("operands").MustRunner(fcmd.listOperands, &struct{}{})
+
+	ccmd := &compareCommand{in: in, out: out}
+	cli.Set("compare").MustRunner(ccmd.run, &compareFlags{})
 
 	scmd := &statsCommand{in: in, out: out}
 	cli.Set("stats").MustRunner(scmd.run, &statsFlags{})

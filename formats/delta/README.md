@@ -219,7 +219,7 @@ func WithSkipDeltas(skip bool) Option
 ```
 WithSkipDeltas disables retaining the per-block Deltas slice in memory when
 only coordinates, strand, errors, alignment length, and identity are needed.
-The parser still validates delta steps and preserves exact alignment block
+The parser still tracks indel counts and preserves exact alignment block
 lengths.
 
 
@@ -228,6 +228,17 @@ func WithStreamOptions(opts ...stream.Option) Option
 ```
 WithStreamOptions appends additional stream.Option values to the underlying
 stream.Scanner or stream.Iter.
+
+
+```go
+func WithStrictDeltas(strict bool) Option
+```
+WithStrictDeltas enforces that cumulative delta steps in every NUCMER
+block match both reference and query coordinate spans (matching paftools.js
+delta2paf CIGAR validation). By default, mismatched trailing spans (which
+nucmer can occasionally emit at sequence boundaries) are accepted by the
+streaming parser and rejected only when building CIGARs via [T.AppendCIGAR]
+or [T.ToPAF](true).
 
 
 

@@ -226,7 +226,6 @@ func TestReaderErrors(t *testing.T) {
 		{name: "too_few_fields", input: "r q\nNUCMER\n>r q 10 10\n1 10 1\n", wantErr: delta.ErrTooFewFields},
 		{name: "coords_out_of_range", input: "r q\nNUCMER\n>r q 10 10\n1 12 1 10 0 0 0\n0\n", wantErr: delta.ErrInvalidCoords},
 		{name: "unterminated_block", input: "r q\nNUCMER\n>r q 10 10\n1 10 1 10 0 0 0\n", wantErr: delta.ErrUnterminatedBlock},
-		{name: "inconsistent_delta", input: "r q\nNUCMER\n>r q 20 20\n1 10 1 12 0 0 0\n0\n", wantErr: delta.ErrInconsistentDelta},
 	}
 
 	for _, tc := range cases {
@@ -246,6 +245,35 @@ func TestReaderErrors(t *testing.T) {
 				t.Fatalf("got error %v, want errors.Is(..., %v)", err, tc.wantErr)
 			}
 		})
+	}
+
+	// Trailing span mismatch observed in real nucmer boundary extensions:
+	// accepted by default (e.g. for delta filter/stats/ani/topaf --cigar=false),
+	// rejected by WithStrictDeltas(true) and by ToPAF(true)/AppendCIGAR.
+	mismatched := "r.fa q.fa\nNUCMER\n>IMGPR_plasmid_2687453176_000001 contig_28030_GH048 94019 24750\n85779 94019 10457 2214 6161 6161 0\n0\n"
+	scStrict := delta.NewScanner(strings.NewReader(mismatched), delta.WithStrictDeltas(true))
+	defer func() { _ = scStrict.Close() }()
+	for scStrict.Scan(t.Context()) {
+	}
+	if err := scStrict.Err(); !errors.Is(err, delta.ErrInconsistentDelta) {
+		t.Fatalf("WithStrictDeltas(true): got %v, want ErrInconsistentDelta", err)
+	}
+
+	var recs []delta.T
+	for rec, err := range delta.Iter(t.Context(), strings.NewReader(mismatched)) {
+		if err != nil {
+			t.Fatalf("default Iter on boundary-mismatched block failed: %v", err)
+		}
+		recs = append(recs, rec)
+	}
+	if len(recs) != 1 || recs[0].AlignmentBlockLength() != 8244 {
+		t.Fatalf("unexpected lenient record: %+v", recs)
+	}
+	if _, err := recs[0].ToPAF(false); err != nil {
+		t.Fatalf("ToPAF(false) on boundary-mismatched block failed: %v", err)
+	}
+	if _, err := recs[0].ToPAF(true); !errors.Is(err, delta.ErrInconsistentDelta) {
+		t.Fatalf("ToPAF(true) on boundary-mismatched block: got %v, want ErrInconsistentDelta", err)
 	}
 }
 

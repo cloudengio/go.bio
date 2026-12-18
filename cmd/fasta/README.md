@@ -3,8 +3,9 @@
 
 Usage of `fasta`
 
-    filter, index, lookup, and compute statistics on FASTA sequence files
+    filter, list, index, lookup, and compute statistics on FASTA sequence files
 
+        list - list sequence IDs and selected fields from a FASTA file or .fidx index
       filter - filter records in a FASTA file using a boolean expression
        stats - compute summary and contiguity statistics for a FASTA file
        index - build a sequence and ID index from a FASTA file

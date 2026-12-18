@@ -50,6 +50,13 @@ fasta index --mode=kmer --k=31 --output=plasmids.k31.fidx plasmids.fa.gz
 ### Find Named Sequences
 
 ```sh
+# List all sequence IDs (from a FASTA file or an existing .fidx index)
+fasta list plasmids.fa.gz
+fasta list plasmids.fidx
+
+# Output ID, length, description, and composition columns as TSV or JSON
+fasta list --fields=id,len,gc,n-count,desc --sort=len-desc --format=tsv plasmids.fa.gz
+
 # Fast existence check via .fidx
 fasta lookup --id=AST0016_000000004532 plasmids.fidx
 
@@ -153,6 +160,14 @@ ani stats --expr='ani=>=95 && qcov=>=80' --format=json ani.tsv
 # Filter and normalize any supported ANI format to standard 5-column TSV
 ani filter --expr='ani=>=95 && (qcov=>=75 || rcov=>=75)' --normalize \
   --output=hq_ani.tsv ani.tsv
+
+# Compare two large ANI tables (supports fastANI, skani, paf/delta ani TSV, etc.)
+ani compare --shards=64 --pairs-out=pair_diffs.tsv minimap2_ani.tsv nucmer_ani.tsv
+
+# Compare two large raw alignment files (PAF vs .delta, PAF vs PAF, or .delta vs .delta)
+# using bounded-memory hash sharding on (reference, query)
+paf compare --shards=64 --min-bases=500 --pairs-out=align_pairs.tsv \
+  alignments.paf.gz nucmer_mummer_align.delta.gz
 ```
 
 ---

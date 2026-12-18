@@ -7,11 +7,12 @@ package main
 import (
 	"io"
 
+	"cloudeng.io/bio/cmd/internal/cliutil"
 	"cloudeng.io/cmdutil/subcmd"
 )
 
 const cmdSpecYAML = `name: delta
-summary: filter, convert, compute ANI, and compute statistics on MUMmer .delta files
+summary: filter, convert, compare, compute ANI, and compute statistics on MUMmer .delta files
 commands:
   - name: filter
     summary: filter alignment blocks in a .delta file using a boolean expression
@@ -25,6 +26,11 @@ commands:
     summary: compute pairwise ANI and coverage from a .delta alignment file
     arguments:
       - "[file] - .delta file to read (supports .gz; defaults to stdin)"
+  - name: compare
+    summary: compare two large alignment files (MUMmer .delta or PAF) using hash sharding
+    arguments:
+      - "<file-a> - first alignment file (.delta or PAF; supports .gz or '-')"
+      - "<file-b> - second alignment file (.delta or PAF; supports .gz or '-')"
   - name: stats
     summary: compute summary statistics for a .delta file
     arguments:
@@ -46,6 +52,9 @@ func createCLI(in io.Reader, out, errOut io.Writer) *subcmd.CommandSetYAML {
 
 	acmd := &aniCommand{in: in, out: out}
 	cli.Set("ani").MustRunner(acmd.run, &aniFlags{})
+
+	ccmd := &compareCommand{in: in, out: out}
+	cli.Set("compare").MustRunner(ccmd.run, &cliutil.AlignCompareFlags{})
 
 	scmd := &statsCommand{in: in, out: out}
 	cli.Set("stats").MustRunner(scmd.run, &statsFlags{})
