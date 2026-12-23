@@ -296,7 +296,7 @@ func (c *listCommand) run(ctx context.Context, values any, args []string) error 
 
 	return cliutil.WithIO(c.in, c.out, args, lf.Output, func(in io.Reader, out io.Writer) error {
 		br := bufio.NewReaderSize(in, fasta.DefaultBufferSize)
-		isFIDX, err := hasFIDXMagic(br)
+		isFIDX, err := index.IsIndex(br)
 		if err != nil {
 			return err
 		}
@@ -312,14 +312,6 @@ func (c *listCommand) run(ctx context.Context, values any, args []string) error 
 		}
 		return listFromFASTA(ctx, br, out, fields, needsCounts, expr, lf, showHeader)
 	})
-}
-
-func hasFIDXMagic(br *bufio.Reader) (bool, error) {
-	magic, err := br.Peek(4)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return false, err
-	}
-	return len(magic) == 4 && string(magic) == "FIDX", nil
 }
 
 func rowFromFASTA(rec *fasta.T, fields []fieldSpec, needsCounts bool) listRow {

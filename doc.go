@@ -25,5 +25,6 @@
 //   - cmd/paf: paf filter, ani, compare, stats, operands
 //   - cmd/delta: delta filter, topaf, ani, compare, stats, operands
 //   - cmd/ani: ani filter, compare, stats, operands
+//   - cmd/dedup: dedup prep-inputs, mobmess expand, mobmess lookup
 //   - cmd/graphml: graphml index, filter, stats, clusters, members, items, neighbors, operands
 package bio

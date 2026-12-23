@@ -56,6 +56,16 @@ func ClearCache()
 ```
 ClearCache clears the weak-pointer cache used by [OpenCached].
 
+### Func IsIndex
+```go
+func IsIndex(br *bufio.Reader) (bool, error)
+```
+IsIndex reports whether br starts with an index file, as written by
+[T.WriteTo], rather than, for example, FASTA text, without consuming any
+of it. It checks only the file signature, not the format version, so that
+[Read] can report an unsupported version rather than the caller treating the
+index as FASTA.
+
 ### Func NewIDOperand
 ```go
 func NewIDOperand[R any](desc string, field func(*R) string) func(name, val string) boolexpr.Operand
