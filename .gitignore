@@ -30,3 +30,6 @@ code_review.md
 CLAUDE.md
 GEMINI.md
 .bio-regression/
+
+# Command binaries built in the repository root by go build ./cmd/<name>.
+/dedup

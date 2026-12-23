@@ -671,6 +671,19 @@ var fileMagic = [8]byte{'F', 'I', 'D', 'X', 2, 0, 0, 0}
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
+// IsIndex reports whether br starts with an index file, as written by
+// [T.WriteTo], rather than, for example, FASTA text, without consuming any of
+// it. It checks only the file signature, not the format version, so that
+// [Read] can report an unsupported version rather than the caller treating
+// the index as FASTA.
+func IsIndex(br *bufio.Reader) (bool, error) {
+	magic, err := br.Peek(4)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	return bytes.Equal(magic, fileMagic[:4]), nil
+}
+
 type countingWriter struct {
 	w io.Writer
 	n int64

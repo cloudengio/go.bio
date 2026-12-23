@@ -16,16 +16,17 @@ go run ./cmd/fasta --help
 go run ./cmd/paf --help
 go run ./cmd/delta --help
 go run ./cmd/ani --help
+go run ./cmd/dedup --help
 go run ./cmd/graphml --help
 ```
 
 Or build binaries into your `$GOBIN` / `PATH`:
 
 ```sh
-go install ./cmd/fasta ./cmd/paf ./cmd/delta ./cmd/ani ./cmd/graphml
+go install ./cmd/fasta ./cmd/paf ./cmd/delta ./cmd/ani ./cmd/dedup ./cmd/graphml
 ```
 
-The examples below use `fasta`, `paf`, `delta`, `ani`, and `graphml` (replace with `go run ./cmd/<tool>` if running without installing).
+The examples below use `fasta`, `paf`, `delta`, `ani`, `dedup`, and `graphml` (replace with `go run ./cmd/<tool>` if running without installing).
 
 ---
 
@@ -168,6 +169,25 @@ ani compare --shards=64 --pairs-out=pair_diffs.tsv minimap2_ani.tsv nucmer_ani.t
 # using bounded-memory hash sharding on (reference, query)
 paf compare --shards=64 --min-bases=500 --pairs-out=align_pairs.tsv \
   alignments.paf.gz nucmer_mummer_align.delta.gz
+```
+
+---
+
+## `dedup` — Exact-Sequence Deduplicated MobMess Clusters
+
+`dedup` maps between `seqkit rmdup -s -D` duplicate clusters and their representatives for MobMess runs (supports `.gz` inputs and `.fidx` indexes):
+
+```sh
+# 1. Build contig <-> representative map and filter circularity metadata
+dedup prep-inputs --duplicates=dups.txt --dedup-fasta=dedup.fa.gz \
+  --out-map=rep_map.tsv --circular=circ.tsv --out-circular=dedup_circ.tsv
+
+# 2. Expand MobMess representative outputs (_contigs.txt, _clusters.txt, _systems.txt)
+dedup mobmess expand --rep-map=rep_map.tsv --rep-prefix=mobmess_dedup \
+  --out-prefix=mobmess_full --circular=circ.tsv
+
+# 3. Look up representative <-> identical copies (optionally annotated with _contigs.txt)
+dedup mobmess lookup --rep-map=rep_map.tsv --direction=from-rep --contigs-table=mobmess_full_contigs.txt contig1
 ```
 
 ---

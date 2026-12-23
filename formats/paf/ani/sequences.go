@@ -149,18 +149,18 @@ func OpenSequences(ctx context.Context, path string) (st *SeqTable, err error) {
 	defer func() { err = errors.Join(err, f.Close()) }()
 
 	br := bufio.NewReaderSize(f, 256*1024)
-	magic, peekErr := br.Peek(4)
-	if peekErr != nil && !errors.Is(peekErr, io.EOF) {
-		return nil, peekErr
+	isIndex, err := index.IsIndex(br)
+	if err != nil {
+		return nil, err
 	}
-	if len(magic) >= 4 && string(magic[:4]) == "FIDX" {
+	if isIndex {
 		idx, err := index.Read(br)
 		if err != nil {
 			return nil, err
 		}
 		return SequencesFromIndex(idx)
 	}
-	if len(magic) >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+	if magic, _ := br.Peek(2); len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
 		gz, err := gzip.NewReader(br)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
