@@ -254,10 +254,7 @@ func (rr *rangeReader) findFirstRecord(hdrEnd, start, end int64) (int64, bool, e
 			return 0, false, err
 		}
 		if prevNL && win[0] == '>' {
-			if cur < end {
-				return cur, true, nil
-			}
-			return 0, false, nil
+			return cur, true, nil
 		}
 		if idx := bytes.Index(win, []byte("\n>")); idx >= 0 {
 			recOff := cur + int64(idx) + 1

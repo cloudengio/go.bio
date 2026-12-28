@@ -805,8 +805,13 @@ func classifyCountDiff(k bucketRecKey, lList, rList []string, canonical bool) (R
 		// Equal multiplicity > 1: compare sorted multiset of record bodies.
 		ls := slices.Clone(lList)
 		rs := slices.Clone(rList)
-		slices.Sort(ls)
-		slices.Sort(rs)
+		if canonical {
+			sortByCanonicalHash(ls)
+			sortByCanonicalHash(rs)
+		} else {
+			slices.Sort(ls)
+			slices.Sort(rs)
+		}
 		for i := range ls {
 			if !recordsEqual(ls[i], rs[i], canonical) {
 				return RecordDiff{
@@ -818,6 +823,19 @@ func classifyCountDiff(k bucketRecKey, lList, rList []string, canonical bool) (R
 		}
 		return RecordDiff{}, false
 	}
+}
+
+func sortByCanonicalHash(list []string) {
+	slices.SortFunc(list, func(a, b string) int {
+		ha := hashRecordCanonical([]byte(a))
+		hb := hashRecordCanonical([]byte(b))
+		for i := range 4 {
+			if c := cmp.Compare(ha[i], hb[i]); c != 0 {
+				return c
+			}
+		}
+		return cmp.Compare(a, b)
+	})
 }
 
 func collectSortedKeys(left, right map[bucketRecKey][]string) []bucketRecKey {
