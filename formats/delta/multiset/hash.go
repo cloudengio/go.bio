@@ -30,10 +30,13 @@ func hashBytes256(b []byte) [4]uint64 {
 //	h_hdr = BLAKE3_256(header_line)
 //	S_a   = sum_j BLAKE3_256(alignment_block_j) mod 2^64 per lane
 //	h     = BLAKE3_256(h_hdr || uint64(m) || S_a)
-func hashRecordCanonical(rec []byte) ([4]uint64, error) {
+//
+// A line consisting of "0" (or "0\r" when CRLF line endings have not been
+// normalized) terminates an alignment block.
+func hashRecordCanonical(rec []byte) [4]uint64 {
 	nl := bytes.IndexByte(rec, '\n')
 	if nl < 0 {
-		return hashBytes256(rec), nil
+		return hashBytes256(rec)
 	}
 	hdrLine := rec[:nl+1]
 	hHdr := blake3.Sum256(hdrLine)
@@ -55,7 +58,7 @@ func hashRecordCanonical(rec []byte) ([4]uint64, error) {
 				line = body[pos : pos+lineEnd]
 				pos += lineEnd + 1
 			}
-			if len(line) == 1 && line[0] == '0' {
+			if isBlockTerminator(line) {
 				foundZero = true
 				break
 			}
@@ -77,7 +80,17 @@ func hashRecordCanonical(rec []byte) ([4]uint64, error) {
 	for i := range 4 {
 		binary.LittleEndian.PutUint64(buf[40+i*8:], sumAlign[i])
 	}
-	return hashBytes256(buf[:]), nil
+	return hashBytes256(buf[:])
+}
+
+func isBlockTerminator(line []byte) bool {
+	switch len(line) {
+	case 1:
+		return line[0] == '0'
+	case 2:
+		return line[0] == '0' && line[1] == '\r'
+	}
+	return false
 }
 
 // extractRefQueryAndBucket parses <ref_id> and <qry_id> from the first line of
@@ -95,10 +108,7 @@ func extractRefQueryAndBucket(rec []byte, numBuckets int) (refID, qryID []byte, 
 	if !ok || len(refID) == 0 {
 		return nil, nil, 0, errInvalidRecord
 	}
-	qryID, _, ok = cutSpaceField(rest)
-	if !ok && len(qryID) == 0 {
-		return nil, nil, 0, errInvalidRecord
-	}
+	qryID, _, _ = cutSpaceField(rest)
 	if len(qryID) == 0 {
 		return nil, nil, 0, errInvalidRecord
 	}
@@ -124,23 +134,38 @@ func cutSpaceField(b []byte) (field, rest []byte, ok bool) {
 	return b[start:i], b[i+1:], true
 }
 
-func fnv64aPair(refID, qryID []byte) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	var h uint64 = offset64
-	for _, c := range refID {
+const (
+	fnvOffset64 = 14695981039346656037
+	fnvPrime64  = 1099511628211
+)
+
+func fnv64aAppend(h uint64, b []byte) uint64 {
+	for _, c := range b {
 		h ^= uint64(c)
-		h *= prime64
-	}
-	h ^= 0
-	h *= prime64
-	for _, c := range qryID {
-		h ^= uint64(c)
-		h *= prime64
+		h *= fnvPrime64
 	}
 	return h
+}
+
+func fnv64aPair(refID, qryID []byte) uint64 {
+	h := fnv64aAppend(fnvOffset64, refID)
+	h *= fnvPrime64 // separator: h ^= 0; h *= prime
+	return fnv64aAppend(h, qryID)
+}
+
+// queryHash is the hash used to select the deterministic subset of query
+// contigs tracked when the per-query summary is capped (see [WithMaxContigs]).
+// It is seeded differently from the bucket hash so that the sampled subset is
+// independent of bucket assignment.
+func queryHash(qryID []byte) uint64 {
+	return fnv64aAppend(fnvOffset64^0x9e3779b97f4a7c15, qryID)
+}
+
+// keepQuery reports whether a query with hash h is retained at the given
+// sampling level: level 0 keeps every query and each increment halves the
+// retained hash space.
+func keepQuery(h uint64, level int) bool {
+	return level == 0 || h>>(64-level) == 0
 }
 
 // normalizeCRLFBytes strips '\r' immediately preceding '\n' in rec, reusing dst.

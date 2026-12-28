@@ -109,24 +109,32 @@ func WithPerQuery(enabled bool) Option {
 	return func(o *options) { o.perQuery = enabled }
 }
 
-// WithMaxContigs caps the number of distinct query contigs tracked per worker
-// when [WithPerQuery] is enabled (0 means unlimited).
+// WithMaxContigs caps the number of distinct query contigs tracked when
+// [WithPerQuery] is enabled (0 means unlimited). When the cap is exceeded a
+// deterministic subset is kept: the queries whose hash falls in the lowest
+// 1/2^L of the hash space, for the smallest level L that fits within the cap
+// (see [Digest.PerQueryLevel]). Every retained query has complete counts, and
+// the subset depends only on the data, not on scheduling or thread count.
 func WithMaxContigs(n int) Option {
 	return func(o *options) { o.maxContigs = max(n, 0) }
 }
 
 // WithDiffBuckets enables Pass 2 exact record diffing across up to k differing
-// buckets on mismatch.
+// buckets on mismatch. Pass 2 re-reads the input files, so [Compare] returns an
+// error if k > 0 and either side is a [DigestSource].
 func WithDiffBuckets(k int) Option {
 	return func(o *options) { o.diffBuckets = max(k, 0) }
 }
 
-// WithMaxDiffs caps the number of exact record diffs collected in Pass 2.
+// WithMaxDiffs caps the number of exact record diffs collected in Pass 2
+// (0 means unlimited).
 func WithMaxDiffs(m int) Option {
 	return func(o *options) { o.maxDiffs = max(m, 0) }
 }
 
-// WithProgress registers a callback invoked periodically with byte progress.
+// WithProgress registers a callback invoked with byte progress after each
+// chunk is scanned. It is called concurrently from multiple worker goroutines
+// and must be safe for concurrent use.
 func WithProgress(fn func(Progress)) Option {
 	return func(o *options) { o.progress = fn }
 }
@@ -143,19 +151,55 @@ func resolveOptions(opts []Option) (options, error) {
 }
 
 type workerAcc struct {
-	buckets  []BucketAcc
-	xor      [4]uint64
-	perQuery map[string]ContigSummary
+	buckets    []BucketAcc
+	xor        [4]uint64
+	perQuery   map[string]ContigSummary
+	level      int
+	maxContigs int
 }
 
-func newWorkerAcc(numBuckets int, perQuery bool) *workerAcc {
+func newWorkerAcc(numBuckets int, perQuery bool, maxContigs int) *workerAcc {
 	w := &workerAcc{
-		buckets: make([]BucketAcc, numBuckets),
+		buckets:    make([]BucketAcc, numBuckets),
+		maxContigs: maxContigs,
 	}
 	if perQuery {
 		w.perQuery = make(map[string]ContigSummary)
 	}
 	return w
+}
+
+// addContig records a query's contribution in the per-query summary, raising
+// the sampling level whenever the summary exceeds the configured cap.
+func (w *workerAcc) addContig(qryID []byte, recLen, h0 uint64) {
+	if !keepQuery(queryHash(qryID), w.level) {
+		return
+	}
+	cs := w.perQuery[string(qryID)]
+	cs.add(recLen, h0)
+	w.perQuery[string(qryID)] = cs
+	w.level = capPerQuery(w.perQuery, w.level, w.maxContigs)
+}
+
+// capPerQuery raises level, dropping queries that fall outside it, until m
+// holds at most maxContigs entries (when maxContigs > 0).
+func capPerQuery(m map[string]ContigSummary, level, maxContigs int) int {
+	for maxContigs > 0 && len(m) > maxContigs && level < maxPerQueryLevel {
+		level++
+		prunePerQuery(m, level)
+	}
+	return level
+}
+
+func prunePerQuery(m map[string]ContigSummary, level int) {
+	if level == 0 {
+		return
+	}
+	for q := range m {
+		if !keepQuery(queryHash([]byte(q)), level) {
+			delete(m, q)
+		}
+	}
 }
 
 // ComputeDigest computes a multiset [Digest] across the given .delta files in
@@ -166,6 +210,45 @@ func ComputeDigest(ctx context.Context, paths []string, opts ...Option) (*Digest
 		return nil, err
 	}
 	return computeDigestWithSide(ctx, "digest", paths, o)
+}
+
+// runWorkers runs fn on n goroutines and returns the first error, cancelling
+// the context passed to the other workers as soon as any of them fails.
+func runWorkers(ctx context.Context, n int, fn func(ctx context.Context, w int) error) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var wg sync.WaitGroup
+	for w := range n {
+		wg.Go(func() {
+			if err := fn(ctx, w); err != nil {
+				cancel(err)
+			}
+		})
+	}
+	wg.Wait()
+	return context.Cause(ctx)
+}
+
+// forEachTask runs fn for every chunk task using up to o.threads workers that
+// pull tasks from a shared queue. newWorker is called once per worker to
+// create its per-task function.
+func forEachTask(ctx context.Context, tasks []chunkTask, o options, newWorker func(w int) func(ctx context.Context, t chunkTask) error) (int, error) {
+	workers := min(max(o.threads, 1), max(len(tasks), 1))
+	var nextTask atomic.Int64
+	err := runWorkers(ctx, workers, func(ctx context.Context, w int) error {
+		run := newWorker(w)
+		for ctx.Err() == nil {
+			idx := int(nextTask.Add(1) - 1)
+			if idx >= len(tasks) {
+				return nil
+			}
+			if err := run(ctx, tasks[idx]); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	})
+	return workers, err
 }
 
 func computeDigestWithSide(ctx context.Context, side string, paths []string, o options) (*Digest, error) {
@@ -187,105 +270,61 @@ func computeDigestWithSide(ctx context.Context, side string, paths []string, o o
 	}
 
 	tasks := buildChunkTasks(files, o.chunkSize)
-	workers := min(max(o.threads, 1), max(len(tasks), 1))
-	perWorker := make([]*workerAcc, workers)
-	for i := range perWorker {
-		perWorker[i] = newWorkerAcc(o.numBuckets, o.perQuery)
-	}
-
 	var bytesRead atomic.Int64
-	var nextTask atomic.Int64
-	var firstErr error
-	var errOnce sync.Once
-
-	var wg sync.WaitGroup
-	for w := range workers {
-		wg.Go(func() {
-			runDigestWorker(ctx, side, totalSize, files, tasks, &nextTask, &bytesRead, perWorker[w], o, &firstErr, &errOnce)
-		})
-	}
-	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if firstErr != nil {
-		return nil, firstErr
-	}
-
-	d := reduceWorkerDigest(prog, inputs, perWorker, o)
-	return d, nil
-}
-
-func runDigestWorker(
-	ctx context.Context,
-	side string,
-	totalSize int64,
-	files []inputFile,
-	tasks []chunkTask,
-	nextTask *atomic.Int64,
-	bytesRead *atomic.Int64,
-	acc *workerAcc,
-	o options,
-	firstErr *error,
-	errOnce *sync.Once,
-) {
-	var crlfBuf []byte
-	for ctx.Err() == nil {
-		idx := int(nextTask.Add(1) - 1)
-		if idx >= len(tasks) {
-			break
-		}
-		t := tasks[idx]
-		inf := files[t.fileIdx]
-		err := scanChunk(ctx, inf, t.start, t.end, o.readBufSize, bytesRead, func(rec []byte) error {
-			if o.normalizeCRLF {
-				rec = normalizeCRLFBytes(rec, crlfBuf[:0])
-				crlfBuf = rec[:0]
+	// Pass 2 re-reads the same files, so keep them in the page cache.
+	dropPages := o.diffBuckets == 0
+	var mu sync.Mutex
+	var perWorker []*workerAcc
+	_, err = forEachTask(ctx, tasks, o, func(int) func(context.Context, chunkTask) error {
+		acc := newWorkerAcc(o.numBuckets, o.perQuery, o.maxContigs)
+		mu.Lock()
+		perWorker = append(perWorker, acc)
+		mu.Unlock()
+		scanner := newChunkScanner(o.readBufSize, &bytesRead, o.normalizeCRLF)
+		return func(ctx context.Context, t chunkTask) error {
+			inf := files[t.fileIdx]
+			if err := scanner.scan(ctx, inf, t.start, t.end, acc.addRecord(o)); err != nil {
+				return fmt.Errorf("%s: %w", inf.path, err)
 			}
-			_, qryID, bucket, err := extractRefQueryAndBucket(rec, o.numBuckets)
-			if err != nil {
-				return err
+			if dropPages {
+				adviseDontNeed(inf.file, t.start, t.end-t.start)
 			}
-			var h [4]uint64
-			if o.canonicalAlignments {
-				if h, err = hashRecordCanonical(rec); err != nil {
-					return err
-				}
-			} else {
-				h = hashBytes256(rec)
-			}
-			recLen := uint64(len(rec))
-			acc.buckets[bucket].add(recLen, h)
-			acc.xor[0] ^= h[0]
-			acc.xor[1] ^= h[1]
-			acc.xor[2] ^= h[2]
-			acc.xor[3] ^= h[3]
-			if o.perQuery {
-				addContigSummary(acc.perQuery, qryID, recLen, h[0], o.maxContigs)
+			if o.progress != nil {
+				o.progress(Progress{Side: side, BytesRead: bytesRead.Load(), TotalBytes: totalSize})
 			}
 			return nil
-		})
-		if err != nil {
-			errOnce.Do(func() { *firstErr = fmt.Errorf("%s: %w", inf.path, err) })
-			return
 		}
-		adviseDontNeed(inf.file, t.start, t.end-t.start)
-		if o.progress != nil {
-			o.progress(Progress{Side: side, BytesRead: bytesRead.Load(), TotalBytes: totalSize})
-		}
+	})
+	if err != nil {
+		return nil, err
 	}
+	return reduceWorkerDigest(prog, inputs, perWorker, o), nil
 }
 
-func addContigSummary(m map[string]ContigSummary, qryID []byte, recLen, h0 uint64, maxContigs int) {
-	if cs, ok := m[string(qryID)]; ok {
-		cs.add(recLen, h0)
-		m[string(qryID)] = cs
-		return
+// addRecord returns the per-record callback that hashes rec into w.
+func (w *workerAcc) addRecord(o options) func(rec []byte) error {
+	return func(rec []byte) error {
+		_, qryID, bucket, err := extractRefQueryAndBucket(rec, o.numBuckets)
+		if err != nil {
+			return err
+		}
+		var h [4]uint64
+		if o.canonicalAlignments {
+			h = hashRecordCanonical(rec)
+		} else {
+			h = hashBytes256(rec)
+		}
+		recLen := uint64(len(rec))
+		w.buckets[bucket].add(recLen, h)
+		w.xor[0] ^= h[0]
+		w.xor[1] ^= h[1]
+		w.xor[2] ^= h[2]
+		w.xor[3] ^= h[3]
+		if w.perQuery != nil {
+			w.addContig(qryID, recLen, h[0])
+		}
+		return nil
 	}
-	if maxContigs > 0 && len(m) >= maxContigs {
-		return
-	}
-	m[string(qryID)] = ContigSummary{Count: 1, Bytes: recLen, Sum64: h0}
 }
 
 func reduceWorkerDigest(prog delta.Program, inputs []InputInfo, perWorker []*workerAcc, o options) *Digest {
@@ -302,6 +341,11 @@ func reduceWorkerDigest(prog delta.Program, inputs []InputInfo, perWorker []*wor
 	if o.perQuery {
 		d.PerQuery = make(map[string]ContigSummary)
 	}
+	// Every worker has complete counts for the queries retained at its own
+	// level, so all workers have complete counts at the highest level.
+	for _, w := range perWorker {
+		d.PerQueryLevel = max(d.PerQueryLevel, w.level)
+	}
 	for _, w := range perWorker {
 		for i := range o.numBuckets {
 			d.buckets[i].merge(w.buckets[i])
@@ -310,10 +354,16 @@ func reduceWorkerDigest(prog delta.Program, inputs []InputInfo, perWorker []*wor
 			d.xor[i] ^= w.xor[i]
 		}
 		for q, cs := range w.perQuery {
+			if !keepQuery(queryHash([]byte(q)), d.PerQueryLevel) {
+				continue
+			}
 			cur := d.PerQuery[q]
 			cur.merge(cs)
 			d.PerQuery[q] = cur
 		}
+	}
+	if d.PerQuery != nil {
+		d.PerQueryLevel = capPerQuery(d.PerQuery, d.PerQueryLevel, o.maxContigs)
 	}
 	for _, b := range d.buckets {
 		d.TotalRecords += b.Count
@@ -352,13 +402,23 @@ type BucketDiff struct {
 	BytesRight uint64 `json:"bytes_right"`
 }
 
+// ContigDiffKind classifies a per-query-contig mismatch.
+type ContigDiffKind string
+
+const (
+	ContigMissingRight  ContigDiffKind = "MISSING_RIGHT"
+	ContigMissingLeft   ContigDiffKind = "MISSING_LEFT"
+	ContigCountMismatch ContigDiffKind = "COUNT_MISMATCH"
+	ContigBodyMismatch  ContigDiffKind = "BODY_MISMATCH"
+)
+
 // ContigDiff summarizes a per-query-contig mismatch found in Pass 1 when
 // [WithPerQuery] is enabled.
 type ContigDiff struct {
-	Query      string `json:"query"`
-	Kind       string `json:"kind"` // MISSING_RIGHT, MISSING_LEFT, COUNT_MISMATCH, BODY_MISMATCH
-	CountLeft  uint64 `json:"count_left"`
-	CountRight uint64 `json:"count_right"`
+	Query      string         `json:"query"`
+	Kind       ContigDiffKind `json:"kind"`
+	CountLeft  uint64         `json:"count_left"`
+	CountRight uint64         `json:"count_right"`
 }
 
 // DiffKind classifies an exact Pass 2 record-level difference.
@@ -385,13 +445,22 @@ type RecordDiff struct {
 
 // CompareResult holds the Pass 1 digest comparison and optional Pass 2 exact
 // record diffs.
+//
+// Left and Right summarize each side; LeftDigest and RightDigest hold the
+// complete digests, which can be large (bucket accumulators and per-query
+// maps), so callers that serialize the result may want to clear them.
 type CompareResult struct {
-	Match            bool         `json:"match"`
-	Left             *Digest      `json:"left"`
-	Right            *Digest      `json:"right"`
-	DifferingBuckets []BucketDiff `json:"differing_buckets,omitempty"`
-	ContigDiffs      []ContigDiff `json:"contig_diffs,omitempty"`
-	RecordDiffs      []RecordDiff `json:"record_diffs,omitempty"`
+	Match            bool          `json:"match"`
+	Left             DigestSummary `json:"left"`
+	Right            DigestSummary `json:"right"`
+	DifferingBuckets []BucketDiff  `json:"differing_buckets,omitempty"`
+	// PerQueryLevel is the sampling level at which ContigDiffs were computed
+	// (see [Digest.PerQueryLevel]); 0 means every query was compared.
+	PerQueryLevel int          `json:"per_query_level,omitempty"`
+	ContigDiffs   []ContigDiff `json:"contig_diffs,omitempty"`
+	RecordDiffs   []RecordDiff `json:"record_diffs,omitempty"`
+	LeftDigest    *Digest      `json:"left_digest,omitempty"`
+	RightDigest   *Digest      `json:"right_digest,omitempty"`
 }
 
 // String returns a human-readable summary of the multiset comparison.
@@ -421,6 +490,9 @@ func (r *CompareResult) String() string {
 	}
 	if len(r.ContigDiffs) > 0 {
 		fmt.Fprintf(&sb, "\nper_query_diffs (%d):", len(r.ContigDiffs))
+		if r.PerQueryLevel > 0 {
+			fmt.Fprintf(&sb, " (sampled: queries in 1/2^%d of the hash space)", r.PerQueryLevel)
+		}
 		for i, cd := range r.ContigDiffs {
 			if i >= 20 {
 				fmt.Fprintf(&sb, "\n  ... (%d more contig diffs)", len(r.ContigDiffs)-20)
@@ -444,9 +516,18 @@ func (r *CompareResult) String() string {
 
 // Compare compares two .delta datasets (each given as file paths or a saved
 // [Digest]).
+//
+// When either side is a saved digest, the settings that determine its hashes
+// (bucket count, canonical alignments, CRLF normalization) and whether it has a
+// per-query summary are taken from that digest, overriding the corresponding
+// options, so that the other side is hashed the same way. Two saved digests
+// with conflicting settings are an error.
 func Compare(ctx context.Context, left, right Source, opts ...Option) (*CompareResult, error) {
 	o, err := resolveOptions(opts)
 	if err != nil {
+		return nil, err
+	}
+	if err := applySourceDigests(&o, left, right); err != nil {
 		return nil, err
 	}
 	dL, err := resolveSourceDigest(ctx, "left", left, o)
@@ -462,9 +543,11 @@ func Compare(ctx context.Context, left, right Source, opts ...Option) (*CompareR
 	}
 
 	res := &CompareResult{
-		Match: dL.Equal(dR),
-		Left:  dL,
-		Right: dR,
+		Match:       dL.Equal(dR),
+		Left:        dL.Summary(),
+		Right:       dR.Summary(),
+		LeftDigest:  dL,
+		RightDigest: dR,
 	}
 	if res.Match {
 		return res, nil
@@ -472,21 +555,48 @@ func Compare(ctx context.Context, left, right Source, opts ...Option) (*CompareR
 
 	res.DifferingBuckets = diffBuckets(dL, dR)
 	if dL.PerQuery != nil && dR.PerQuery != nil {
-		res.ContigDiffs = diffPerQuery(dL.PerQuery, dR.PerQuery)
+		res.PerQueryLevel = max(dL.PerQueryLevel, dR.PerQueryLevel)
+		res.ContigDiffs = diffPerQuery(dL.PerQuery, dR.PerQuery, res.PerQueryLevel)
 	}
-	if o.diffBuckets > 0 && len(left.Paths) > 0 && len(right.Paths) > 0 && len(res.DifferingBuckets) > 0 {
+	if o.diffBuckets > 0 && len(res.DifferingBuckets) > 0 {
 		k := min(o.diffBuckets, len(res.DifferingBuckets))
 		targetBuckets := make(map[int]struct{}, k)
 		for i := range k {
 			targetBuckets[res.DifferingBuckets[i].Bucket] = struct{}{}
 		}
-		diffs, err := runPass2Diff(ctx, left.Paths, right.Paths, targetBuckets, o)
-		if err != nil {
+		if res.RecordDiffs, err = runPass2Diff(ctx, left.Paths, right.Paths, targetBuckets, o); err != nil {
 			return nil, err
 		}
-		res.RecordDiffs = diffs
 	}
 	return res, nil
+}
+
+// applySourceDigests validates the sources against o and adopts the hashing
+// settings of any saved digest.
+func applySourceDigests(o *options, left, right Source) error {
+	if o.diffBuckets > 0 && (left.Digest != nil || right.Digest != nil) {
+		return fmt.Errorf("multiset: Pass 2 diffs (%d buckets requested) need .delta files on both sides, not a saved digest", o.diffBuckets)
+	}
+	switch {
+	case left.Digest != nil && right.Digest != nil:
+		if err := checkDigestCompatibility(left.Digest, right.Digest); err != nil {
+			return err
+		}
+		adoptDigestSettings(o, left.Digest)
+	case left.Digest != nil:
+		adoptDigestSettings(o, left.Digest)
+	case right.Digest != nil:
+		adoptDigestSettings(o, right.Digest)
+	}
+	return nil
+}
+
+// adoptDigestSettings makes o hash records the same way as d.
+func adoptDigestSettings(o *options, d *Digest) {
+	o.numBuckets = d.NumBuckets
+	o.canonicalAlignments = d.CanonicalAlignments
+	o.normalizeCRLF = d.NormalizeCRLF
+	o.perQuery = d.PerQuery != nil
 }
 
 func resolveSourceDigest(ctx context.Context, side string, src Source, o options) (*Digest, error) {
@@ -509,6 +619,9 @@ func checkDigestCompatibility(a, b *Digest) error {
 	if a.CanonicalAlignments != b.CanonicalAlignments {
 		return fmt.Errorf("multiset: mismatched canonical_alignments %t vs %t", a.CanonicalAlignments, b.CanonicalAlignments)
 	}
+	if a.NormalizeCRLF != b.NormalizeCRLF {
+		return fmt.Errorf("multiset: mismatched normalize_crlf %t vs %t", a.NormalizeCRLF, b.NormalizeCRLF)
+	}
 	return nil
 }
 
@@ -528,23 +641,32 @@ func diffBuckets(a, b *Digest) []BucketDiff {
 	return diffs
 }
 
-func diffPerQuery(left, right map[string]ContigSummary) []ContigDiff {
+// diffPerQuery compares the queries retained at the given sampling level on
+// both sides.
+func diffPerQuery(left, right map[string]ContigSummary, level int) []ContigDiff {
+	keep := func(q string) bool { return keepQuery(queryHash([]byte(q)), level) }
 	var diffs []ContigDiff
 	for q, l := range left {
+		if !keep(q) {
+			continue
+		}
 		r, ok := right[q]
 		if !ok {
-			diffs = append(diffs, ContigDiff{Query: q, Kind: "MISSING_RIGHT", CountLeft: l.Count})
+			diffs = append(diffs, ContigDiff{Query: q, Kind: ContigMissingRight, CountLeft: l.Count})
 			continue
 		}
 		if l.Count != r.Count {
-			diffs = append(diffs, ContigDiff{Query: q, Kind: "COUNT_MISMATCH", CountLeft: l.Count, CountRight: r.Count})
+			diffs = append(diffs, ContigDiff{Query: q, Kind: ContigCountMismatch, CountLeft: l.Count, CountRight: r.Count})
 		} else if l.Sum64 != r.Sum64 || l.Bytes != r.Bytes {
-			diffs = append(diffs, ContigDiff{Query: q, Kind: "BODY_MISMATCH", CountLeft: l.Count, CountRight: r.Count})
+			diffs = append(diffs, ContigDiff{Query: q, Kind: ContigBodyMismatch, CountLeft: l.Count, CountRight: r.Count})
 		}
 	}
 	for q, r := range right {
+		if !keep(q) {
+			continue
+		}
 		if _, ok := left[q]; !ok {
-			diffs = append(diffs, ContigDiff{Query: q, Kind: "MISSING_LEFT", CountRight: r.Count})
+			diffs = append(diffs, ContigDiff{Query: q, Kind: ContigMissingLeft, CountRight: r.Count})
 		}
 	}
 	slices.SortFunc(diffs, func(a, b ContigDiff) int {
@@ -584,59 +706,15 @@ func extractBucketRecords(ctx context.Context, paths []string, targets map[int]s
 	defer closeInputFiles(files)
 
 	tasks := buildChunkTasks(files, o.chunkSize)
-	workers := min(max(o.threads, 1), max(len(tasks), 1))
-	perWorker := make([][]extractedRecord, workers)
-	var nextTask atomic.Int64
-	var firstErr error
-	var errOnce sync.Once
-
-	var wg sync.WaitGroup
-	for w := range workers {
-		wg.Go(func() {
-			perWorker[w] = runExtractWorker(ctx, files, tasks, &nextTask, targets, o, &firstErr, &errOnce)
-		})
-	}
-	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if firstErr != nil {
-		return nil, firstErr
-	}
-
-	grouped := make(map[bucketRecKey][]string)
-	for _, list := range perWorker {
-		for _, er := range list {
-			grouped[er.key] = append(grouped[er.key], er.body)
-		}
-	}
-	return grouped, nil
-}
-
-func runExtractWorker(
-	ctx context.Context,
-	files []inputFile,
-	tasks []chunkTask,
-	nextTask *atomic.Int64,
-	targets map[int]struct{},
-	o options,
-	firstErr *error,
-	errOnce *sync.Once,
-) []extractedRecord {
-	var out []extractedRecord
-	var crlfBuf []byte
-	for ctx.Err() == nil {
-		idx := int(nextTask.Add(1) - 1)
-		if idx >= len(tasks) {
-			break
-		}
-		t := tasks[idx]
-		inf := files[t.fileIdx]
-		err := scanChunk(ctx, inf, t.start, t.end, o.readBufSize, nil, func(rec []byte) error {
-			if o.normalizeCRLF {
-				rec = normalizeCRLFBytes(rec, crlfBuf[:0])
-				crlfBuf = rec[:0]
-			}
+	var mu sync.Mutex
+	var perWorker []*[]extractedRecord
+	_, err = forEachTask(ctx, tasks, o, func(int) func(context.Context, chunkTask) error {
+		out := new([]extractedRecord)
+		mu.Lock()
+		perWorker = append(perWorker, out)
+		mu.Unlock()
+		scanner := newChunkScanner(o.readBufSize, nil, o.normalizeCRLF)
+		collect := func(rec []byte) error {
 			refID, qryID, bucket, err := extractRefQueryAndBucket(rec, o.numBuckets)
 			if err != nil {
 				return err
@@ -644,18 +722,31 @@ func runExtractWorker(
 			if _, ok := targets[bucket]; !ok {
 				return nil
 			}
-			out = append(out, extractedRecord{
+			*out = append(*out, extractedRecord{
 				key:  bucketRecKey{bucket: bucket, ref: string(refID), qry: string(qryID)},
 				body: string(rec),
 			})
 			return nil
-		})
-		if err != nil {
-			errOnce.Do(func() { *firstErr = err })
-			return out
+		}
+		return func(ctx context.Context, t chunkTask) error {
+			inf := files[t.fileIdx]
+			if err := scanner.scan(ctx, inf, t.start, t.end, collect); err != nil {
+				return fmt.Errorf("%s: %w", inf.path, err)
+			}
+			return nil
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	grouped := make(map[bucketRecKey][]string)
+	for _, list := range perWorker {
+		for _, er := range *list {
+			grouped[er.key] = append(grouped[er.key], er.body)
 		}
 	}
-	return out
+	return grouped, nil
 }
 
 func diffExtractedGroups(left, right map[bucketRecKey][]string, o options) []RecordDiff {
@@ -697,9 +788,7 @@ func recordsEqual(a, b string, canonical bool) bool {
 	if !canonical {
 		return false
 	}
-	ha, errA := hashRecordCanonical([]byte(a))
-	hb, errB := hashRecordCanonical([]byte(b))
-	return errA == nil && errB == nil && ha == hb
+	return hashRecordCanonical([]byte(a)) == hashRecordCanonical([]byte(b))
 }
 
 func classifyCountDiff(k bucketRecKey, lList, rList []string, canonical bool) (RecordDiff, bool) {

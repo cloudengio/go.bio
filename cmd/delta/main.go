@@ -9,5 +9,15 @@ package main
 import "cloudeng.io/bio/cmd/internal/cliutil"
 
 func main() {
-	cliutil.Main("delta", createCLI)
+	cliutil.MainWithErrorCode("delta", createCLI, errorExitCode)
+}
+
+// errorExitCode returns the exit code for an error from the command named by
+// args: 2 for multiset compare, whose contract is 0=match, 1=differ, 2=error,
+// and 1 for every other command.
+func errorExitCode(args []string) int {
+	if len(args) >= 2 && args[0] == "multiset" && args[1] == "compare" {
+		return multisetErrorExit
+	}
+	return 1
 }

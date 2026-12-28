@@ -23,6 +23,8 @@ const (
 	// HashAlgorithm identifies the 256-bit additive multiset hash.
 	HashAlgorithm = "blake3-256-lthash4x64"
 	bucketAccSize = 48
+	// maxPerQueryLevel bounds the per-query sampling level.
+	maxPerQueryLevel = 63
 )
 
 // BucketAcc accumulates count, byte size, and 4x64-bit wrapping sums for a
@@ -93,6 +95,11 @@ type Digest struct {
 	NumBuckets          int                      `json:"num_buckets"`
 	BucketsB64          string                   `json:"buckets_b64"`
 	PerQuery            map[string]ContigSummary `json:"per_query,omitempty"`
+	// PerQueryLevel is the sampling level of PerQuery when it was capped by
+	// [WithMaxContigs]: only queries whose hash falls in the lowest
+	// 1/2^PerQueryLevel of the hash space are present, each with complete
+	// counts. Zero means every query is present.
+	PerQueryLevel int `json:"per_query_level,omitempty"`
 
 	sum     [4]uint64
 	xor     [4]uint64
@@ -115,6 +122,7 @@ func (d *Digest) Equal(o *Digest) bool {
 	}
 	if d.Program != o.Program ||
 		d.CanonicalAlignments != o.CanonicalAlignments ||
+		d.NormalizeCRLF != o.NormalizeCRLF ||
 		d.TotalRecords != o.TotalRecords ||
 		d.TotalBytes != o.TotalBytes ||
 		d.SumHex != o.SumHex ||
@@ -129,6 +137,37 @@ func (d *Digest) Equal(o *Digest) bool {
 		}
 	}
 	return true
+}
+
+// DigestSummary is the compact description of one side of a comparison
+// reported by [CompareResult].
+type DigestSummary struct {
+	Program             delta.Program `json:"program"`
+	CanonicalAlignments bool          `json:"canonical_alignments"`
+	NormalizeCRLF       bool          `json:"normalize_crlf,omitempty"`
+	Inputs              []InputInfo   `json:"inputs"`
+	TotalRecords        uint64        `json:"total_records"`
+	TotalBytes          uint64        `json:"total_bytes"`
+	SumHex              string        `json:"sum_hex"`
+	NumBuckets          int           `json:"num_buckets"`
+	PerQueryContigs     int           `json:"per_query_contigs,omitempty"`
+	PerQueryLevel       int           `json:"per_query_level,omitempty"`
+}
+
+// Summary returns the compact description of d.
+func (d *Digest) Summary() DigestSummary {
+	return DigestSummary{
+		Program:             d.Program,
+		CanonicalAlignments: d.CanonicalAlignments,
+		NormalizeCRLF:       d.NormalizeCRLF,
+		Inputs:              d.Inputs,
+		TotalRecords:        d.TotalRecords,
+		TotalBytes:          d.TotalBytes,
+		SumHex:              d.SumHex,
+		NumBuckets:          d.NumBuckets,
+		PerQueryContigs:     len(d.PerQuery),
+		PerQueryLevel:       d.PerQueryLevel,
+	}
 }
 
 func (d *Digest) finalizeEncoding() {
@@ -220,6 +259,9 @@ func ReadDigest(r io.Reader) (*Digest, error) {
 	}
 	if d.NumBuckets <= 0 || d.NumBuckets&(d.NumBuckets-1) != 0 {
 		return nil, fmt.Errorf("invalid num_buckets %d (must be power of 2)", d.NumBuckets)
+	}
+	if d.PerQueryLevel < 0 || d.PerQueryLevel > maxPerQueryLevel {
+		return nil, fmt.Errorf("invalid per_query_level %d (must be 0..%d)", d.PerQueryLevel, maxPerQueryLevel)
 	}
 	var err error
 	if d.sum, err = parse4x64Hex(d.SumHex); err != nil {

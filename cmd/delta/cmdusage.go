@@ -2,26 +2,16 @@
 // Use of this source code is governed by the Apache-2.0
 // license that can be found in the LICENSE file.
 
-// panic: field Threads: failed to parse tag: threads,0,number of parallel reader/hasher workers (defaults to min(CPU count, 16))
+// Usage of delta
 //
-// goroutine 1 [running]:
-// cloudeng.io/cmdutil/subcmd.(*CurrentCommand).MustRunner(0x10?, 0x102dfed78?, {0x102dc2ac8?, 0x65698684ee80?})
+//	filter, convert, compare, compute ANI, and compute statistics on MUMmer .delta
+//	files
 //
-//	/Users/cnicolaou/LocalOnly/dev/github.com/cloudengio/go.pkgs/cmdutil/subcmd/yaml.go:146 +0x80
-//
-// main.createCLIWithExit({0x102e307d8, 0x656986782018}, {0x102e30778, 0x656986782020}, {0x102e30778, 0x656986782028}, 0x102e321c0)
-//
-//	/Users/cnicolaou/LocalOnly/dev/github.com/cloudengio/go.bio/cmd/delta/cli.go:74 +0x5c4
-//
-// main.createCLI({0x102e307d8?, 0x656986782018?}, {0x102e30778?, 0x656986782020?}, {0x102e30778?, 0x656986782028?})
-//
-//	/Users/cnicolaou/LocalOnly/dev/github.com/cloudengio/go.bio/cmd/delta/cli.go:53 +0x3c
-//
-// cloudeng.io/bio/cmd/internal/cliutil.Main({0x102bc3670, 0x5}, 0x102e321b8)
-//
-//	/Users/cnicolaou/LocalOnly/dev/github.com/cloudengio/go.bio/cmd/internal/cliutil/cliutil.go:36 +0xe0
-//
-// main.main()
-//
-//	/Users/cnicolaou/LocalOnly/dev/github.com/cloudengio/go.bio/cmd/delta/main.go:12 +0x30
+//	  filter - filter alignment blocks in a .delta file using a boolean expression
+//	   topaf - convert alignment blocks in a .delta file to PAF format
+//	     ani - compute pairwise ANI and coverage from a .delta alignment file
+//	 compare - compare two large alignment files (MUMmer .delta or PAF) using hash sharding
+//	multiset - fast parallel multiset-hash comparison and digests for .delta files
+//	   stats - compute summary statistics for a .delta file
+//	operands - list available filter operands
 package main

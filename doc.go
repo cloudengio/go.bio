@@ -12,7 +12,7 @@
 //     boolean filtering, and pairwise ANI computation (paf2ani / MUMmer delta-filter).
 //   - formats/delta and formats/delta/multiset: MUMmer .delta parser, writer,
 //     PAF converter, boolean filtering, statistics, pairwise ANI computation,
-//     and parallel O(1)-memory multiset-hash comparison/digests.
+//     and parallel multiset-hash comparison/digests.
 //   - formats/ani: parser, normalizer, filter, and statistics for ANI tables
 //     (fastANI, skani, BLAST, MUMmer, Mash, sourmash, paf ani TSV).
 //   - formats/compare: sharded comparison for large ANI tables and raw alignment

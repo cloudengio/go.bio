@@ -30,21 +30,63 @@ import (
 )
 
 // Main runs the CLI built by createCLI with signal handling and exit codes:
-// 0 on success or --help, 130 on SIGINT/SIGTERM, and 1 on error.
+// 0 on success or --help, 130 on SIGINT/SIGTERM, the requested code for an
+// [*ExitError], and 1 on any other error.
 func Main(cmdName string, create func(in io.Reader, out, errOut io.Writer) *subcmd.CommandSetYAML) {
+	MainWithErrorCode(cmdName, create, nil)
+}
+
+// ExitError requests a specific process exit code from [Main]. If Err is nil
+// no message is printed, which suits outcomes such as "inputs differ" that
+// are reported on stdout rather than being failures.
+type ExitError struct {
+	Code int
+	Err  error
+}
+
+func (e *ExitError) Error() string {
+	if e.Err == nil {
+		return fmt.Sprintf("exit status %d", e.Code)
+	}
+	return e.Err.Error()
+}
+
+func (e *ExitError) Unwrap() error { return e.Err }
+
+// MainWithErrorCode is like [Main], except that errorCode, if non-nil, chooses
+// the exit code for errors (including flag-parsing errors) that are not an
+// [*ExitError], given the command-line arguments that follow the program
+// name. This lets a subcommand with its own exit-code contract, such as
+// 0=match, 1=differ, 2=error, report usage errors consistently.
+func MainWithErrorCode(cmdName string, create func(in io.Reader, out, errOut io.Writer) *subcmd.CommandSetYAML, errorCode func(args []string) int) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	cli := create(os.Stdin, os.Stdout, os.Stderr)
 	err := cli.Dispatch(ctx)
 	interrupted := ctx.Err() != nil
 	stop()
+	os.Exit(exitCode(os.Stderr, cmdName, err, interrupted, os.Args[1:], errorCode))
+}
+
+// exitCode reports err on errOut, if appropriate, and returns the process
+// exit code for it.
+func exitCode(errOut io.Writer, cmdName string, err error, interrupted bool, args []string, errorCode func([]string) int) int {
 	if err == nil || errors.Is(err, flag.ErrHelp) {
-		return
+		return 0
 	}
 	if interrupted || errors.Is(err, context.Canceled) {
-		os.Exit(130)
+		return 130
 	}
-	fmt.Fprintln(os.Stderr, ErrorMessage(cmdName, err))
-	os.Exit(1)
+	if ee, ok := errors.AsType[*ExitError](err); ok {
+		if ee.Err != nil {
+			fmt.Fprintln(errOut, ErrorMessage(cmdName, ee.Err))
+		}
+		return ee.Code
+	}
+	fmt.Fprintln(errOut, ErrorMessage(cmdName, err))
+	if errorCode != nil {
+		return errorCode(args)
+	}
+	return 1
 }
 
 // ErrorMessage prefixes err with cmdName unless it already carries that prefix.

@@ -6,7 +6,6 @@ package main
 
 import (
 	"io"
-	"os"
 
 	"cloudeng.io/bio/cmd/internal/cliutil"
 	"cloudeng.io/cmdutil/subcmd"
@@ -33,14 +32,14 @@ commands:
       - "<file-a> - first alignment file (.delta or PAF; supports .gz or '-')"
       - "<file-b> - second alignment file (.delta or PAF; supports .gz or '-')"
   - name: multiset
-    summary: fast O(1)-memory parallel multiset-hash comparison and digests for .delta files
+    summary: fast parallel multiset-hash comparison and digests for .delta files
     commands:
       - name: digest
         summary: compute and save a reusable multiset digest (.digest.json) for .delta file(s)
         arguments:
           - "<file>... - .delta file(s) or globs to digest"
       - name: compare
-        summary: compare two .delta datasets or saved digests (exit 0=match, 1=differ, 2=error)
+        summary: compare two .delta datasets or saved digests (exit 0=match, 1=differ, 2=error, including usage errors)
   - name: stats
     summary: compute summary statistics for a .delta file
     arguments:
@@ -50,10 +49,6 @@ commands:
 `
 
 func createCLI(in io.Reader, out, errOut io.Writer) *subcmd.CommandSetYAML {
-	return createCLIWithExit(in, out, errOut, os.Exit)
-}
-
-func createCLIWithExit(in io.Reader, out, errOut io.Writer, exitFn func(int)) *subcmd.CommandSetYAML {
 	cli := subcmd.MustFromYAML(cmdSpecYAML)
 	cli.SetOutput(errOut)
 
@@ -70,7 +65,7 @@ func createCLIWithExit(in io.Reader, out, errOut io.Writer, exitFn func(int)) *s
 	ccmd := &compareCommand{in: in, out: out}
 	cli.Set("compare").MustRunner(ccmd.run, &cliutil.AlignCompareFlags{})
 
-	mcmd := &multisetCommand{out: out, errOut: errOut, exit: exitFn}
+	mcmd := &multisetCommand{out: out, errOut: errOut}
 	cli.Set("multiset", "digest").MustRunner(mcmd.runDigest, &multisetDigestFlags{})
 	cli.Set("multiset", "compare").MustRunner(mcmd.runCompare, &multisetCompareFlags{})
 

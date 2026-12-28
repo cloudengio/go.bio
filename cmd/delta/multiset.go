@@ -19,41 +19,49 @@ import (
 	"cloudeng.io/cmdutil/flags"
 )
 
+// MultisetHashFlags (exported so that the flags package can register it as an
+// embedded struct) are the flags shared by multiset digest and compare that
+// control how records are read and hashed.
+type MultisetHashFlags struct {
+	Threads             int  `subcmd:"threads,0,'number of parallel reader/hasher workers (defaults to min(CPU count, 16))'"`
+	ChunkMB             int  `subcmd:"chunk-mb,64,byte-range chunk size in MiB for splitting large files"`
+	Buckets             int  `subcmd:"buckets,4096,power-of-two sub-bucket count for Pass 1 localization (taken from a saved digest when comparing against one)"`
+	CanonicalAlignments bool `subcmd:"canonical-alignments,false,make hash invariant to alignment block order within each >ref qry record (taken from a saved digest when comparing against one)"`
+	NormalizeCRLF       bool `subcmd:"normalize-crlf,false,strip CR before LF before hashing (taken from a saved digest when comparing against one)"`
+	PerQuery            bool `subcmd:"per-query,false,track per-query-contig summary in Pass 1; memory grows with the number of query contigs"`
+	MaxContigs          int  `subcmd:"max-contigs,0,'cap on query contigs tracked with --per-query; beyond it a deterministic hash-selected subset is kept (0 for unlimited)'"`
+	Progress            bool `subcmd:"progress,false,print periodic throughput and progress updates to stderr"`
+}
+
 type multisetDigestFlags struct {
-	Threads             int    `subcmd:"threads,0,'number of parallel reader/hasher workers (defaults to min(CPU count, 16))'"`
-	ChunkMB             int    `subcmd:"chunk-mb,64,byte-range chunk size in MiB for splitting large files"`
-	Buckets             int    `subcmd:"buckets,4096,power-of-two sub-bucket count for Pass 1 localization"`
-	CanonicalAlignments bool   `subcmd:"canonical-alignments,false,make hash invariant to alignment block order within each >ref qry record"`
-	NormalizeCRLF       bool   `subcmd:"normalize-crlf,false,strip CR before LF before hashing"`
-	PerQuery            bool   `subcmd:"per-query,false,track per-query-contig summary in Pass 1"`
-	MaxContigs          int    `subcmd:"max-contigs,0,'maximum query contigs tracked per worker with --per-query (0 for unlimited)'"`
-	Progress            bool   `subcmd:"progress,false,print periodic throughput and progress updates to stderr"`
-	Output              string `subcmd:"output,,output digest JSON file path (defaults to stdout)"`
+	MultisetHashFlags
+	Output string `subcmd:"output,,output digest JSON file path (defaults to stdout)"`
 }
 
 type multisetCompareFlags struct {
-	Left                flags.Repeating                  `subcmd:"left,,left .delta file path or glob (repeatable)"`
-	Right               flags.Repeating                  `subcmd:"right,,right .delta file path or glob (repeatable)"`
-	LeftDigest          string                           `subcmd:"left-digest,,saved .digest.json file for left side (replaces --left)"`
-	RightDigest         string                           `subcmd:"right-digest,,saved .digest.json file for right side (replaces --right)"`
-	Threads             int                              `subcmd:"threads,0,'number of parallel reader/hasher workers (defaults to min(CPU count, 16))'"`
-	ChunkMB             int                              `subcmd:"chunk-mb,64,byte-range chunk size in MiB for splitting large files"`
-	Buckets             int                              `subcmd:"buckets,4096,power-of-two sub-bucket count for Pass 1 localization"`
-	CanonicalAlignments bool                             `subcmd:"canonical-alignments,false,make hash invariant to alignment block order within each >ref qry record"`
-	NormalizeCRLF       bool                             `subcmd:"normalize-crlf,false,strip CR before LF before hashing"`
-	PerQuery            bool                             `subcmd:"per-query,false,track per-query-contig summary in Pass 1"`
-	MaxContigs          int                              `subcmd:"max-contigs,0,'maximum query contigs tracked per worker with --per-query (0 for unlimited)'"`
-	DiffBuckets         int                              `subcmd:"diff-buckets,0,on mismatch run Pass 2 on up to K differing buckets for exact record diffs"`
-	MaxDiffs            int                              `subcmd:"max-diffs,50,maximum individual record diffs reported in Pass 2"`
-	Progress            bool                             `subcmd:"progress,false,print periodic throughput and progress updates to stderr"`
-	Format              flags.Enum[cliutil.OutputFormat] `subcmd:"format,text,output format: text or json"`
-	Output              string                           `subcmd:"output,,output report file path (defaults to stdout)"`
+	MultisetHashFlags
+	Left           flags.Repeating                  `subcmd:"left,,left .delta file path or glob (repeatable)"`
+	Right          flags.Repeating                  `subcmd:"right,,right .delta file path or glob (repeatable)"`
+	LeftDigest     string                           `subcmd:"left-digest,,saved .digest.json file for left side (replaces --left)"`
+	RightDigest    string                           `subcmd:"right-digest,,saved .digest.json file for right side (replaces --right)"`
+	DiffBuckets    int                              `subcmd:"diff-buckets,0,'on mismatch re-read up to K differing buckets for exact record diffs (Pass 2; requires --left and --right files, not digests)'"`
+	MaxDiffs       int                              `subcmd:"max-diffs,50,'maximum individual record diffs reported in Pass 2 (0 for unlimited)'"`
+	IncludeDigests bool                             `subcmd:"include-digests,false,include both complete digests in --format=json output"`
+	Format         flags.Enum[cliutil.OutputFormat] `subcmd:"format,text,output format: text or json"`
+	Output         string                           `subcmd:"output,,output report file path (defaults to stdout)"`
 }
+
+// multisetErrorExit is the exit code for any error from multiset compare;
+// 1 is reserved for "datasets differ".
+const multisetErrorExit = 2
+
+// errMultisetDiffer is returned by multiset compare, after the report has
+// been written, when the datasets differ.
+var errMultisetDiffer = &cliutil.ExitError{Code: 1}
 
 type multisetCommand struct {
 	out    io.Writer
 	errOut io.Writer
-	exit   func(int)
 }
 
 func (c *multisetCommand) runDigest(ctx context.Context, values any, args []string) error {
@@ -70,11 +78,7 @@ func (c *multisetCommand) runDigest(ctx context.Context, values any, args []stri
 			return err
 		}
 	}
-	opts, err := buildMultisetOptions(
-		df.Threads, df.ChunkMB, df.Buckets,
-		df.CanonicalAlignments, df.NormalizeCRLF,
-		df.PerQuery, df.MaxContigs, 0, 0, df.Progress, c.errOut,
-	)
+	opts, err := df.options(c.errOut)
 	if err != nil {
 		return err
 	}
@@ -88,39 +92,44 @@ func (c *multisetCommand) runDigest(ctx context.Context, values any, args []stri
 	})
 }
 
+// runCompare returns nil when the datasets match, errMultisetDiffer when they
+// differ, and any other error otherwise; the delta command's main maps these
+// to exit codes 0, 1 and 2.
 func (c *multisetCommand) runCompare(ctx context.Context, values any, _ []string) error {
 	cf := values.(*multisetCompareFlags)
 	res, err := c.executeCompare(ctx, cf)
 	if err != nil {
-		if c.exit != nil {
-			_, _ = fmt.Fprintln(c.errOut, cliutil.ErrorMessage("delta", err))
-			c.exit(2)
-			return nil
-		}
 		return err
 	}
-	writeErr := writeMultisetOutput(c.out, cf.Output, func(w io.Writer) error {
+	if !cf.IncludeDigests {
+		res.LeftDigest, res.RightDigest = nil, nil
+	}
+	err = writeMultisetOutput(c.out, cf.Output, func(w io.Writer) error {
 		if cf.Format.Value == cliutil.OutputJSON {
 			return cliutil.WriteJSON(w, res)
 		}
 		_, err := fmt.Fprintln(w, res.String())
 		return err
 	})
-	if writeErr != nil {
-		if c.exit != nil {
-			_, _ = fmt.Fprintln(c.errOut, cliutil.ErrorMessage("delta", writeErr))
-			c.exit(2)
-			return nil
-		}
-		return writeErr
+	if err != nil {
+		return err
 	}
-	if !res.Match && c.exit != nil {
-		c.exit(1)
+	if !res.Match {
+		return errMultisetDiffer
 	}
 	return nil
 }
 
 func (c *multisetCommand) executeCompare(ctx context.Context, cf *multisetCompareFlags) (*multiset.CompareResult, error) {
+	if cf.DiffBuckets < 0 {
+		return nil, fmt.Errorf("--diff-buckets must be >= 0, got %d", cf.DiffBuckets)
+	}
+	if cf.MaxDiffs < 0 {
+		return nil, fmt.Errorf("--max-diffs must be >= 0, got %d", cf.MaxDiffs)
+	}
+	if cf.DiffBuckets > 0 && (cf.LeftDigest != "" || cf.RightDigest != "") {
+		return nil, errors.New("--diff-buckets requires --left and --right .delta files; it cannot be used with --left-digest or --right-digest")
+	}
 	leftSrc, err := resolveCompareSide("left", cf.Left.Values, cf.LeftDigest, cf.Output)
 	if err != nil {
 		return nil, err
@@ -129,14 +138,14 @@ func (c *multisetCommand) executeCompare(ctx context.Context, cf *multisetCompar
 	if err != nil {
 		return nil, err
 	}
-	opts, err := buildMultisetOptions(
-		cf.Threads, cf.ChunkMB, cf.Buckets,
-		cf.CanonicalAlignments, cf.NormalizeCRLF,
-		cf.PerQuery, cf.MaxContigs, cf.DiffBuckets, cf.MaxDiffs, cf.Progress, c.errOut,
-	)
+	opts, err := cf.options(c.errOut)
 	if err != nil {
 		return nil, err
 	}
+	opts = append(opts,
+		multiset.WithDiffBuckets(cf.DiffBuckets),
+		multiset.WithMaxDiffs(cf.MaxDiffs),
+	)
 	return multiset.Compare(ctx, leftSrc, rightSrc, opts...)
 }
 
@@ -169,67 +178,50 @@ func resolveCompareSide(side string, rawPaths []string, digestPath, outPath stri
 	return multiset.FileSource(paths...), nil
 }
 
+// expandInputArgs expands any glob patterns in raw; other arguments are used
+// as given.
 func expandInputArgs(raw []string) ([]string, error) {
 	var paths []string
 	for _, item := range raw {
-		for tok := range strings.SplitSeq(item, ",") {
-			tok = strings.TrimSpace(tok)
-			if tok == "" {
-				continue
-			}
-			if strings.ContainsAny(tok, "*?[") {
-				matches, err := filepath.Glob(tok)
-				if err != nil {
-					return nil, err
-				}
-				if len(matches) == 0 {
-					return nil, fmt.Errorf("pattern %q matched no files", tok)
-				}
-				paths = append(paths, matches...)
-				continue
-			}
-			paths = append(paths, tok)
+		if !strings.ContainsAny(item, "*?[") {
+			paths = append(paths, item)
+			continue
 		}
+		matches, err := filepath.Glob(item)
+		if err != nil {
+			return nil, err
+		}
+		if len(matches) == 0 {
+			return nil, fmt.Errorf("pattern %q matched no files", item)
+		}
+		paths = append(paths, matches...)
 	}
 	return paths, nil
 }
 
-func buildMultisetOptions(
-	threads, chunkMB, buckets int,
-	canonical, normalizeCRLF, perQuery bool,
-	maxContigs, diffBuckets, maxDiffs int,
-	progress bool,
-	errOut io.Writer,
-) ([]multiset.Option, error) {
-	if threads < 0 {
-		return nil, fmt.Errorf("--threads must be >= 0, got %d", threads)
+// options validates hf and returns the corresponding multiset options.
+func (hf *MultisetHashFlags) options(errOut io.Writer) ([]multiset.Option, error) {
+	if hf.Threads < 0 {
+		return nil, fmt.Errorf("--threads must be >= 0, got %d", hf.Threads)
 	}
-	if chunkMB <= 0 {
-		return nil, fmt.Errorf("--chunk-mb must be >= 1, got %d", chunkMB)
+	if hf.ChunkMB <= 0 {
+		return nil, fmt.Errorf("--chunk-mb must be >= 1, got %d", hf.ChunkMB)
 	}
-	if maxContigs < 0 {
-		return nil, fmt.Errorf("--max-contigs must be >= 0, got %d", maxContigs)
-	}
-	if diffBuckets < 0 {
-		return nil, fmt.Errorf("--diff-buckets must be >= 0, got %d", diffBuckets)
-	}
-	if maxDiffs < 0 {
-		return nil, fmt.Errorf("--max-diffs must be >= 0, got %d", maxDiffs)
+	if hf.MaxContigs < 0 {
+		return nil, fmt.Errorf("--max-contigs must be >= 0, got %d", hf.MaxContigs)
 	}
 	opts := []multiset.Option{
-		multiset.WithChunkSize(int64(chunkMB) << 20),
-		multiset.WithBuckets(buckets),
-		multiset.WithCanonicalAlignments(canonical),
-		multiset.WithNormalizeCRLF(normalizeCRLF),
-		multiset.WithPerQuery(perQuery),
-		multiset.WithMaxContigs(maxContigs),
-		multiset.WithDiffBuckets(diffBuckets),
-		multiset.WithMaxDiffs(maxDiffs),
+		multiset.WithChunkSize(int64(hf.ChunkMB) << 20),
+		multiset.WithBuckets(hf.Buckets),
+		multiset.WithCanonicalAlignments(hf.CanonicalAlignments),
+		multiset.WithNormalizeCRLF(hf.NormalizeCRLF),
+		multiset.WithPerQuery(hf.PerQuery),
+		multiset.WithMaxContigs(hf.MaxContigs),
 	}
-	if threads > 0 {
-		opts = append(opts, multiset.WithThreads(threads))
+	if hf.Threads > 0 {
+		opts = append(opts, multiset.WithThreads(hf.Threads))
 	}
-	if progress && errOut != nil {
+	if hf.Progress && errOut != nil {
 		opts = append(opts, multiset.WithProgress(newProgressPrinter(errOut)))
 	}
 	return opts, nil

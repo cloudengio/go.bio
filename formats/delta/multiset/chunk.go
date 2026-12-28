@@ -175,6 +175,14 @@ func newRangeReader(ra io.ReaderAt, size, bufSize int64, bytesRead *atomic.Int64
 	}
 }
 
+// reset points rr at a new file, discarding any buffered data.
+func (rr *rangeReader) reset(ra io.ReaderAt, size int64) {
+	rr.ra = ra
+	rr.size = size
+	rr.bufOff = 0
+	rr.bufLen = 0
+}
+
 func (rr *rangeReader) fillAt(off int64) error {
 	toRead := min(int64(len(rr.buf)), rr.size-off)
 	if toRead <= 0 {
@@ -309,25 +317,55 @@ func (rr *rangeReader) readRecord(pos int64, dst []byte) ([]byte, int64, error) 
 	return dst, rr.size, nil
 }
 
-func scanChunk(ctx context.Context, inf inputFile, start, end, readBufSize int64, bytesRead *atomic.Int64, fn func([]byte) error) error {
-	rr := newRangeReader(inf.file, inf.size, readBufSize, bytesRead)
-	pos, ok, err := rr.findFirstRecord(inf.hdrEnd, start, end)
+// chunkScanner holds the per-worker read and record buffers so that they are
+// allocated once per worker rather than once per chunk.
+type chunkScanner struct {
+	rr        *rangeReader
+	recBuf    []byte
+	crlfBuf   []byte
+	normalize bool
+}
+
+func newChunkScanner(readBufSize int64, bytesRead *atomic.Int64, normalizeCRLF bool) *chunkScanner {
+	return &chunkScanner{
+		rr:        newRangeReader(nil, 0, readBufSize, bytesRead),
+		recBuf:    make([]byte, 0, 64*1024),
+		normalize: normalizeCRLF,
+	}
+}
+
+// scan calls fn for every record whose leading '>' lies in [start, end) of
+// inf. Each record passed to fn ends with '\n' (one is supplied for a final
+// record that lacks it) and, when CRLF normalization is enabled, has '\r'
+// removed before each '\n'. The slice passed to fn is only valid for the
+// duration of the call.
+func (s *chunkScanner) scan(ctx context.Context, inf inputFile, start, end int64, fn func([]byte) error) error {
+	s.rr.reset(inf.file, inf.size)
+	pos, ok, err := s.rr.findFirstRecord(inf.hdrEnd, start, end)
 	if err != nil || !ok {
 		return err
 	}
-	recBuf := make([]byte, 0, 64*1024)
 	for pos < end && pos < inf.size {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rec, nextPos, err := rr.readRecord(pos, recBuf[:0])
+		rec, nextPos, err := s.rr.readRecord(pos, s.recBuf[:0])
 		if err != nil {
 			return err
+		}
+		if rec[len(rec)-1] != '\n' {
+			rec = append(rec, '\n')
+		}
+		s.recBuf = rec[:0]
+		if s.normalize {
+			if norm := normalizeCRLFBytes(rec, s.crlfBuf[:0]); &norm[0] != &rec[0] {
+				s.crlfBuf = norm[:0]
+				rec = norm
+			}
 		}
 		if err := fn(rec); err != nil {
 			return err
 		}
-		recBuf = rec[:0]
 		pos = nextPos
 	}
 	return nil
