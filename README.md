@@ -13,8 +13,9 @@ Format libraries live under formats/:
   - formats/paf and formats/paf/ani: PAF alignment parser, statistics,
     boolean filtering, and pairwise ANI computation (paf2ani / MUMmer
     delta-filter).
-  - formats/delta: MUMmer .delta parser, writer, PAF converter, boolean
-    filtering, statistics, and pairwise ANI computation.
+  - formats/delta and formats/delta/multiset: MUMmer .delta parser, writer,
+    PAF converter, boolean filtering, statistics, pairwise ANI computation,
+    and parallel multiset-hash comparison/digests.
   - formats/ani: parser, normalizer, filter, and statistics for ANI tables
     (fastANI, skani, BLAST, MUMmer, Mash, sourmash, paf ani TSV).
   - formats/compare: sharded comparison for large ANI tables and raw
@@ -26,7 +27,8 @@ Format libraries live under formats/:
 Command-line tools live under cmd/:
   - cmd/fasta: fasta list, filter, stats, index, lookup, operands
   - cmd/paf: paf filter, ani, compare, stats, operands
-  - cmd/delta: delta filter, topaf, ani, compare, stats, operands
+  - cmd/delta: delta filter, topaf, ani, compare, multiset {digest,
+    compare}, stats, operands
   - cmd/ani: ani filter, compare, stats, operands
   - cmd/dedup: dedup prep-inputs, mobmess expand, mobmess lookup
   - cmd/graphml: graphml index, filter, stats, clusters, members, items,
@@ -183,6 +185,14 @@ delta topaf --output=alignments.paf alignments.delta.gz
 # optional --fasta restricts to known sequences and adds 1.0 self-diagonals)
 delta ani --scoring=paf2ani --ties=ordered --min-coverage=0.8 \
   --format=tsv --output=ani.tsv alignments.delta.gz
+
+# Verify exact record-set equivalence across huge sharded vs unsharded .delta runs
+# with no temporary files (exit 0=match, 1=differ, 2=error). Hashing settings
+# (--buckets, --canonical-alignments, --normalize-crlf) come from a saved digest;
+# --diff-buckets (Pass 2) needs .delta files on both sides.
+delta multiset digest --threads=16 --per-query --output=ref.digest.json mummer_align.delta
+delta multiset compare --left-digest=ref.digest.json --right='shards/shard_*_of_16.delta' --threads=16
+delta multiset compare --left=mummer_align.delta --right='shards/shard_*.delta' --per-query --diff-buckets=1
 ```
 
 ---

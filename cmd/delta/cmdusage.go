@@ -11,6 +11,7 @@
 //	   topaf - convert alignment blocks in a .delta file to PAF format
 //	     ani - compute pairwise ANI and coverage from a .delta alignment file
 //	 compare - compare two large alignment files (MUMmer .delta or PAF) using hash sharding
+//	multiset - fast parallel multiset-hash comparison and digests for .delta files
 //	   stats - compute summary statistics for a .delta file
 //	operands - list available filter operands
 package main

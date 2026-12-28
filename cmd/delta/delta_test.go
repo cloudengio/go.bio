@@ -8,13 +8,17 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"cloudeng.io/bio/cmd/internal/cliutil"
 	"cloudeng.io/bio/formats/compare"
 	"cloudeng.io/bio/formats/delta"
+	"cloudeng.io/bio/formats/delta/multiset"
 	pafani "cloudeng.io/bio/formats/paf/ani"
 )
 
@@ -208,5 +212,102 @@ func TestCompareCLI(t *testing.T) {
 	}
 	if res.FormatA != compare.AlignFormatDelta || res.FormatB != compare.AlignFormatPAF || res.SharedPairs != 1 || res.OnlyAPairs != 1 {
 		t.Fatalf("unexpected delta compare result: %+v", res)
+	}
+}
+
+func TestMultisetCLI(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	aPath := writeTestFile(t, dir, "a.delta", testDeltaData, false)
+	bPath := writeTestFile(t, dir, "b.delta", testDeltaData, false)
+	digestPath := filepath.Join(dir, "a.digest.json")
+
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		cli := createCLI(strings.NewReader(""), &out, &errOut)
+		err := cli.DispatchWithArgs(ctx, "delta", append([]string{"multiset"}, args...)...)
+		return out.String(), err
+	}
+	isDiffer := func(err error) bool {
+		ee, ok := errors.AsType[*cliutil.ExitError](err)
+		return ok && ee.Code == 1
+	}
+
+	// 1. digest command.
+	if _, err := run("digest", "--per-query", "--buckets=64", "--output="+digestPath, aPath); err != nil {
+		t.Fatalf("multiset digest failed: %v", err)
+	}
+
+	// 2. compare --left-digest vs matching file -> nil error (exit 0). The
+	// digest's bucket count is used even though --buckets is not given.
+	out, err := run("compare", "--left-digest="+digestPath, "--right="+bPath)
+	if err != nil || !strings.Contains(out, "status: MATCH") {
+		t.Fatalf("expected MATCH, got err=%v out=%s", err, out)
+	}
+
+	// 3. compare mismatch -> errMultisetDiffer (exit 1) + JSON diff report
+	// without the full digests.
+	modData := strings.Replace(testDeltaData, "1 200 101 300 5 5 0", "1 200 101 300 6 6 0", 1)
+	modPath := writeTestFile(t, dir, "mod.delta", modData, false)
+	out, err = run("compare", "--left="+aPath, "--right="+modPath, "--per-query", "--diff-buckets=1", "--format=json")
+	if !isDiffer(err) {
+		t.Fatalf("expected the differ exit error, got %v", err)
+	}
+	var cmpRes multiset.CompareResult
+	if err := json.Unmarshal([]byte(out), &cmpRes); err != nil {
+		t.Fatalf("unmarshal multiset compare json: %v", err)
+	}
+	if cmpRes.Match || len(cmpRes.RecordDiffs) != 1 || cmpRes.RecordDiffs[0].Kind != multiset.DiffBody {
+		t.Fatalf("unexpected multiset compare json: %+v", cmpRes)
+	}
+	if cmpRes.LeftDigest != nil || strings.Contains(out, "buckets_b64") {
+		t.Fatalf("full digests should be omitted without --include-digests")
+	}
+	out, err = run("compare", "--left="+aPath, "--right="+modPath, "--format=json", "--include-digests")
+	if !isDiffer(err) || !strings.Contains(out, "buckets_b64") {
+		t.Fatalf("expected full digests with --include-digests, got err=%v", err)
+	}
+
+}
+
+func TestMultisetCLIErrors(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	aPath := writeTestFile(t, dir, "a.delta", testDeltaData, false)
+	bPath := writeTestFile(t, dir, "b.delta", testDeltaData, false)
+	digestPath := filepath.Join(dir, "a.digest.json")
+	cli := createCLI(strings.NewReader(""), io.Discard, io.Discard)
+	if err := cli.DispatchWithArgs(ctx, "delta", "multiset", "digest", "--output="+digestPath, aPath); err != nil {
+		t.Fatal(err)
+	}
+	// Errors are returned as plain errors, which main maps to exit 2.
+	for _, args := range [][]string{
+		{"compare", "--left=" + filepath.Join(dir, "missing.delta"), "--right=" + bPath},
+		{"compare", "--left-digest=" + digestPath, "--right=" + bPath, "--diff-buckets=1"},
+		{"compare", "--left=" + aPath, "--right=" + bPath, "--format=xml"},
+		{"compare", "--left=" + aPath},
+	} {
+		cli := createCLI(strings.NewReader(""), io.Discard, io.Discard)
+		err := cli.DispatchWithArgs(ctx, "delta", append([]string{"multiset"}, args...)...)
+		if _, isExit := errors.AsType[*cliutil.ExitError](err); err == nil || isExit {
+			t.Errorf("%v: expected a plain error, got %v", args, err)
+		}
+	}
+}
+
+func TestErrorExitCode(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"multiset", "compare", "--format=xml"}, 2},
+		{[]string{"multiset", "digest"}, 1},
+		{[]string{"compare", "a", "b"}, 1},
+		{nil, 1},
+	} {
+		if got := errorExitCode(tc.args); got != tc.want {
+			t.Errorf("errorExitCode(%v) = %d, want %d", tc.args, got, tc.want)
+		}
 	}
 }

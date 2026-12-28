@@ -69,7 +69,18 @@ one per line.
 func Main(cmdName string, create func(in io.Reader, out, errOut io.Writer) *subcmd.CommandSetYAML)
 ```
 Main runs the CLI built by createCLI with signal handling and exit codes:
-0 on success or --help, 130 on SIGINT/SIGTERM, and 1 on error.
+0 on success or --help, 130 on SIGINT/SIGTERM, the requested code for an
+[*ExitError], and 1 on any other error.
+
+### Func MainWithErrorCode
+```go
+func MainWithErrorCode(cmdName string, create func(in io.Reader, out, errOut io.Writer) *subcmd.CommandSetYAML, errorCode func(args []string) int)
+```
+MainWithErrorCode is like [Main], except that errorCode, if non-nil, chooses
+the exit code for errors (including flag-parsing errors) that are not an
+[*ExitError], given the command-line arguments that follow the program name.
+This lets a subcommand with its own exit-code contract, such as 0=match,
+1=differ, 2=error, report usage errors consistently.
 
 ### Func OpenInput
 ```go
@@ -267,6 +278,31 @@ AlignFormatFlag adapts [compare.AlignFormat] for [flags.Enum].
 func (AlignFormatFlag) EnumValues() map[string]AlignFormatFlag
 ```
 EnumValues implements [flags.EnumValue].
+
+
+
+
+### Type ExitError
+```go
+type ExitError struct {
+	Code int
+	Err  error
+}
+```
+ExitError requests a specific process exit code from [Main]. If Err is nil
+no message is printed, which suits outcomes such as "inputs differ" that are
+reported on stdout rather than being failures.
+
+### Methods
+
+```go
+func (e *ExitError) Error() string
+```
+
+
+```go
+func (e *ExitError) Unwrap() error
+```
 
 
 

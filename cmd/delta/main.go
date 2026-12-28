@@ -6,8 +6,35 @@
 // pairwise ANI, and summarize MUMmer .delta alignment files.
 package main
 
-import "cloudeng.io/bio/cmd/internal/cliutil"
+import (
+	"strings"
+
+	"cloudeng.io/bio/cmd/internal/cliutil"
+)
 
 func main() {
-	cliutil.Main("delta", createCLI)
+	cliutil.MainWithErrorCode("delta", createCLI, errorExitCode)
+}
+
+// errorExitCode returns the exit code for an error from the command named by
+// args: 2 for multiset compare, whose contract is 0=match, 1=differ, 2=error,
+// and 1 for every other command.
+func errorExitCode(args []string) int {
+	var cmds []string
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		cmds = append(cmds, a)
+		if len(cmds) == 2 {
+			break
+		}
+	}
+	if len(cmds) == 2 && cmds[0] == "multiset" && cmds[1] == "compare" {
+		return multisetErrorExit
+	}
+	return 1
 }

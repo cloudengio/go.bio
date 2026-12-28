@@ -31,6 +31,15 @@ commands:
     arguments:
       - "<file-a> - first alignment file (.delta or PAF; supports .gz or '-')"
       - "<file-b> - second alignment file (.delta or PAF; supports .gz or '-')"
+  - name: multiset
+    summary: fast parallel multiset-hash comparison and digests for .delta files
+    commands:
+      - name: digest
+        summary: compute and save a reusable multiset digest (.digest.json) for .delta file(s)
+        arguments:
+          - "<file>... - .delta file(s) or globs to digest"
+      - name: compare
+        summary: compare two .delta datasets or saved digests (exit 0=match, 1=differ, 2=error, including usage errors)
   - name: stats
     summary: compute summary statistics for a .delta file
     arguments:
@@ -55,6 +64,10 @@ func createCLI(in io.Reader, out, errOut io.Writer) *subcmd.CommandSetYAML {
 
 	ccmd := &compareCommand{in: in, out: out}
 	cli.Set("compare").MustRunner(ccmd.run, &cliutil.AlignCompareFlags{})
+
+	mcmd := &multisetCommand{out: out, errOut: errOut}
+	cli.Set("multiset", "digest").MustRunner(mcmd.runDigest, &multisetDigestFlags{})
+	cli.Set("multiset", "compare").MustRunner(mcmd.runCompare, &multisetCompareFlags{})
 
 	scmd := &statsCommand{in: in, out: out}
 	cli.Set("stats").MustRunner(scmd.run, &statsFlags{})

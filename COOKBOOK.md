@@ -146,6 +146,14 @@ delta topaf --output=alignments.paf alignments.delta.gz
 # optional --fasta restricts to known sequences and adds 1.0 self-diagonals)
 delta ani --scoring=paf2ani --ties=ordered --min-coverage=0.8 \
   --format=tsv --output=ani.tsv alignments.delta.gz
+
+# Verify exact record-set equivalence across huge sharded vs unsharded .delta runs
+# with no temporary files (exit 0=match, 1=differ, 2=error). Hashing settings
+# (--buckets, --canonical-alignments, --normalize-crlf) come from a saved digest;
+# --diff-buckets (Pass 2) needs .delta files on both sides.
+delta multiset digest --threads=16 --per-query --output=ref.digest.json mummer_align.delta
+delta multiset compare --left-digest=ref.digest.json --right='shards/shard_*_of_16.delta' --threads=16
+delta multiset compare --left=mummer_align.delta --right='shards/shard_*.delta' --per-query --diff-buckets=1
 ```
 
 ---
