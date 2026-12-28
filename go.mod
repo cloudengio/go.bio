@@ -15,6 +15,7 @@ require (
 	cloudeng.io/sys v0.0.0-20261123235553-076c9b54dc11 // indirect
 	cloudeng.io/text v0.0.16-0.20260624171915-da98fe9dec2b // indirect
 	cloudeng.io/types v0.0.0-20261123235553-076c9b54dc11 // indirect
+	github.com/zeebo/blake3 v0.3.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )

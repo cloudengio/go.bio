@@ -15,6 +15,7 @@ import (
 
 	"cloudeng.io/bio/formats/compare"
 	"cloudeng.io/bio/formats/delta"
+	"cloudeng.io/bio/formats/delta/multiset"
 	pafani "cloudeng.io/bio/formats/paf/ani"
 )
 
@@ -208,5 +209,65 @@ func TestCompareCLI(t *testing.T) {
 	}
 	if res.FormatA != compare.AlignFormatDelta || res.FormatB != compare.AlignFormatPAF || res.SharedPairs != 1 || res.OnlyAPairs != 1 {
 		t.Fatalf("unexpected delta compare result: %+v", res)
+	}
+}
+
+func TestMultisetCLI(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	aPath := writeTestFile(t, dir, "a.delta", testDeltaData, false)
+	bPath := writeTestFile(t, dir, "b.delta", testDeltaData, false)
+	digestPath := filepath.Join(dir, "a.digest.json")
+
+	// 1. digest command.
+	var out, errOut bytes.Buffer
+	cli := createCLIWithExit(strings.NewReader(""), &out, &errOut, func(int) { t.Fatal("unexpected exit") })
+	if err := cli.DispatchWithArgs(ctx, "delta", "multiset", "digest", "--per-query", "--output="+digestPath, aPath); err != nil {
+		t.Fatalf("multiset digest failed: %v (stderr: %s)", err, errOut.String())
+	}
+
+	// 2. compare --left-digest vs matching file -> exit 0 (no exit call).
+	out.Reset()
+	errOut.Reset()
+	exitCode := 0
+	cli = createCLIWithExit(strings.NewReader(""), &out, &errOut, func(c int) { exitCode = c })
+	if err := cli.DispatchWithArgs(ctx, "delta", "multiset", "compare", "--left-digest="+digestPath, "--right="+bPath, "--per-query"); err != nil {
+		t.Fatalf("multiset compare match failed: %v", err)
+	}
+	if exitCode != 0 || !strings.Contains(out.String(), "status: MATCH") {
+		t.Fatalf("expected exitCode=0 and MATCH, got code=%d out=%s", exitCode, out.String())
+	}
+
+	// 3. compare mismatch -> exit 1 + JSON diff report.
+	modData := strings.Replace(testDeltaData, "1 200 101 300 5 5 0", "1 200 101 300 6 6 0", 1)
+	modPath := writeTestFile(t, dir, "mod.delta", modData, false)
+	out.Reset()
+	errOut.Reset()
+	exitCode = 0
+	cli = createCLIWithExit(strings.NewReader(""), &out, &errOut, func(c int) { exitCode = c })
+	if err := cli.DispatchWithArgs(ctx, "delta", "multiset", "compare",
+		"--left="+aPath, "--right="+modPath, "--per-query", "--diff-buckets=1", "--format=json",
+	); err != nil {
+		t.Fatalf("multiset compare diff failed: %v", err)
+	}
+	if exitCode != 1 {
+		t.Fatalf("expected exitCode=1 on mismatch, got %d", exitCode)
+	}
+	var cmpRes multiset.CompareResult
+	if err := json.Unmarshal(out.Bytes(), &cmpRes); err != nil {
+		t.Fatalf("unmarshal multiset compare json: %v", err)
+	}
+	if cmpRes.Match || len(cmpRes.RecordDiffs) != 1 || cmpRes.RecordDiffs[0].Kind != multiset.DiffBody {
+		t.Fatalf("unexpected multiset compare json: %+v", cmpRes)
+	}
+
+	// 4. compare error (missing file) -> exit 2.
+	out.Reset()
+	errOut.Reset()
+	exitCode = 0
+	cli = createCLIWithExit(strings.NewReader(""), &out, &errOut, func(c int) { exitCode = c })
+	_ = cli.DispatchWithArgs(ctx, "delta", "multiset", "compare", "--left="+filepath.Join(dir, "missing.delta"), "--right="+bPath)
+	if exitCode != 2 {
+		t.Fatalf("expected exitCode=2 on error, got %d (stderr: %s)", exitCode, errOut.String())
 	}
 }
